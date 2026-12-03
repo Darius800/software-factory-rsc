@@ -141,17 +141,13 @@ MANDATORY_DEV = [{"roles": ["developer"], "phases": ["implementation"]}]
 # ---- catalog ---------------------------------------------------------------
 
 class CatalogTests(unittest.TestCase):
-    def test_approved_digest_is_pending_maintainer_review(self):
-        # The Apache-2.0 relicensing changed the catalog. Until the maintainer
-        # approves the candidate digest, production loading must refuse.
-        self.assertIsNone(APPROVED_REGISTRY_DIGEST)
-        self.assertEqual(CANDIDATE_REGISTRY_DIGEST,
+    def test_approved_digest_is_the_reviewed_value(self):
+        # Approved explicitly by the maintainer on 2026-12-03 (Apache-2.0 relicensing).
+        self.assertEqual(APPROVED_REGISTRY_DIGEST,
                          "sha256:24ed7b1757a4f3c331511070290d1bcc11b6f670f5bb3cdd39d3a04bd83aebc2")
-        with self.assertRaisesRegex(SkillsError, "no human-approved skills catalog digest"):
-            load_trusted_registry()
-        with mock.patch("factory_skills.trust.APPROVED_REGISTRY_DIGEST", CANDIDATE_REGISTRY_DIGEST):
-            reg = load_trusted_registry()
-        self.assertEqual((reg.digest, reg.trust), (CANDIDATE_REGISTRY_DIGEST, "approved"))
+        self.assertEqual(CANDIDATE_REGISTRY_DIGEST, APPROVED_REGISTRY_DIGEST)
+        reg = load_trusted_registry()
+        self.assertEqual((reg.digest, reg.trust), (APPROVED_REGISTRY_DIGEST, "approved"))
 
     def test_without_approved_digest_production_load_refuses(self):
         with mock.patch("factory_skills.trust.APPROVED_REGISTRY_DIGEST", None),                 self.assertRaisesRegex(SkillsError, "no human-approved skills catalog digest"):
