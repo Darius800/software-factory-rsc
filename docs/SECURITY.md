@@ -52,6 +52,36 @@ regression remains a residual: a deterministic guard refuses known tampering
 primitives before GREEN, but it is not a proof. Production GO requires the
 owner to accept that residual.
 
+## Why the custom Linux sandbox remains
+
+A GitHub-hosted runner is an ephemeral VM per job. It is not a boundary inside
+a job. Code that runs as the runner user in a job:
+
+- can use passwordless `sudo`;
+- can read the job's environment, including secrets passed to its steps;
+- can read the runner's home and temporary files (`GITHUB_ENV`, `GITHUB_OUTPUT`, a persisted checkout token);
+- can reach the network to exfiltrate source or evidence;
+- can write any file that a later step reads as evidence.
+
+A separate job without secrets and with `permissions: {}` removes the
+credential exposure. It still allows network egress, and it returns results
+through artifacts that the candidate controls.
+
+The sandbox closes these paths for candidate code:
+
+- an unprivileged user with an empty capability set and `no_new_privs`;
+- new PID, mount, IPC, UTS and network namespaces;
+- tmpfs over the runner home, `/tmp` and the runner temp directory;
+- read-only trusted inputs;
+- a cleared environment;
+- resource limits;
+- verdicts computed outside the sandbox.
+
+`tests/test_isolation.py` exercises these controls adversarially on hosted
+Linux. No simpler alternative has shown equivalent guarantees, so the sandbox
+is kept. Replacing it requires an alternative that passes the same
+adversarial suite.
+
 ## Publication and merge
 
 Local tests simulate the Git Data API and exercise reconstruction and
