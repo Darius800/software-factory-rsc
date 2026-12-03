@@ -1,0 +1,31 @@
+name: Factory Portability Core
+
+on:
+  workflow_call:
+    outputs:
+      result:
+        description: Portability smoke result
+        value: ${{ jobs.smoke.outputs.result }}
+
+permissions: {}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      result: ${{ steps.probe.outputs.result }}
+    steps:
+      - name: Verify caller
+        env:
+          CALLER: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$CALLER" = "example-owner/factory-sandbox"
+
+      - name: Portability probe
+        id: probe
+        run: |
+          echo "result=FACTORY_PORT_OK" >> "$GITHUB_OUTPUT"
+          echo "FACTORY_PORT_OK"

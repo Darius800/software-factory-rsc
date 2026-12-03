@@ -1,0 +1,149 @@
+name: Factory Secure Portability Core
+
+on:
+  workflow_call:
+    inputs:
+      factory_sha:
+        description: Full commit SHA the caller pinned in its uses reference.
+        required: true
+        type: string
+    secrets:
+      SF_PORT_PASSED:
+        description: Fictitious secret the caller passes explicitly.
+        required: true
+      SF_PORT_UNPASSED:
+        description: Fictitious secret the caller holds but must not pass.
+        required: false
+    outputs:
+      port03:
+        description: PORT-03 result
+        value: ${{ jobs.secrets-probe.outputs.result }}
+      port04:
+        description: PORT-04 result
+        value: ${{ jobs.permissions-probe.outputs.result }}
+
+permissions: {}
+
+jobs:
+  secrets-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    outputs:
+      result: ${{ steps.probe.outputs.result }}
+    steps:
+      - name: Verify caller and Core workflow identity
+        env:
+          CALLER: ${{ github.repository }}
+          PINNED: ${{ inputs.factory_sha }}
+          WF_SHA: ${{ job.workflow_sha }}
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_PATH: ${{ job.workflow_file_path }}
+        run: |
+          set -euo pipefail
+          for v in CALLER PINNED WF_SHA WF_REPO WF_PATH; do
+            if [ -z "${!v}" ]; then echo "missing identity property: $v" >&2; exit 1; fi
+          done
+          test "$CALLER" = "example-owner/factory-sandbox"
+          [[ "$PINNED" =~ ^[0-9a-f]{40}$ ]]
+          test "$WF_SHA" = "$PINNED"
+          test "$WF_REPO" = "example-owner/software-factory"
+          test "$WF_PATH" = ".github/workflows/secure-portability.yml"
+          echo "core_workflow_identity_verified=true"
+
+      - name: Probe secret availability (presence only)
+        id: probe
+        env:
+          PASSED: ${{ secrets.SF_PORT_PASSED }}
+          UNPASSED: ${{ secrets.SF_PORT_UNPASSED }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PASSED" ]; then passed=true; else passed=false; fi
+          if [ -n "$UNPASSED" ]; then unpassed=true; else unpassed=false; fi
+          echo "passed_secret_available=$passed"
+          echo "unpassed_secret_available=$unpassed"
+          test "$passed" = true
+          test "$unpassed" = false
+          echo "result=PORT03_OK" >> "$GITHUB_OUTPUT"
+
+  permissions-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.push-probe.outputs.result }}
+    steps:
+      - name: Verify caller and Core workflow identity
+        env:
+          CALLER: ${{ github.repository }}
+          PINNED: ${{ inputs.factory_sha }}
+          WF_SHA: ${{ job.workflow_sha }}
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_PATH: ${{ job.workflow_file_path }}
+        run: |
+          set -euo pipefail
+          for v in CALLER PINNED WF_SHA WF_REPO WF_PATH; do
+            if [ -z "${!v}" ]; then echo "missing identity property: $v" >&2; exit 1; fi
+          done
+          test "$CALLER" = "example-owner/factory-sandbox"
+          [[ "$PINNED" =~ ^[0-9a-f]{40}$ ]]
+          test "$WF_SHA" = "$PINNED"
+          test "$WF_REPO" = "example-owner/software-factory"
+          test "$WF_PATH" = ".github/workflows/secure-portability.yml"
+          echo "core_workflow_identity_verified=true"
+
+      - name: Checkout caller repository (read access)
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+
+      # actions/checkout v5.0.1 (src/git-auth-helper.ts) can persist auth as:
+      # http.<origin>/.extraheader and url.<origin>/.insteadOf in .git/config,
+      # core.sshCommand plus key/known_hosts files in RUNNER_TEMP, and a temporary
+      # HOME with .gitconfig under RUNNER_TEMP. It does not use includeIf; it is
+      # checked anyway. The token value is searched for but never printed.
+      - name: Verify read access and absence of persisted credentials
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "$TOKEN"
+          test -f README.md
+          git rev-parse --verify HEAD > /dev/null
+          pattern='(extraheader|credential|insteadof|includeif|sshcommand)'
+          fail() { echo "persisted credentials: $1" >&2; exit 1; }
+          if git config --local --name-only --get-regexp "$pattern"; then fail "local git config"; fi
+          if git config --global --name-only --get-regexp "$pattern"; then fail "global git config"; fi
+          test ! -e "$HOME/.git-credentials" || fail "HOME/.git-credentials"
+          if grep -rIqiE 'authorization:|x-access-token' .git 2>/dev/null; then fail "auth header text in .git"; fi
+          if grep -rqF -- "$TOKEN" .git "$HOME/.gitconfig" "$RUNNER_TEMP" 2>/dev/null; then
+            fail "token value found on disk"
+          fi
+          leftovers="$(find "$RUNNER_TEMP" -maxdepth 2 \( -name .gitconfig -o -name '*_known_hosts' \) | wc -l)"
+          test "$leftovers" = 0 || fail "checkout temp config or ssh files in RUNNER_TEMP"
+          echo "persisted_credentials=none"
+
+      # Scope of this proof: it shows the token can perform git-upload-pack (read)
+      # and is refused git-receive-pack (push) on this repository. It does not
+      # enumerate every capability of the token (API writes, other scopes).
+      - name: Prove token cannot push (non-destructive)
+        id: push-probe
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          probe() {
+            printf 'Authorization: Basic %s\n' "$auth" | curl -sS -o /dev/null \
+              --max-time 20 -w '%{http_code}' -H @- \
+              "https://github.com/${REPO}.git/info/refs?service=$1"
+          }
+          read_code="$(probe git-upload-pack)"
+          write_code="$(probe git-receive-pack)"
+          echo "upload_pack_http=$read_code"
+          echo "receive_pack_http=$write_code"
+          test "$read_code" = 200
+          test "$write_code" = 403
+          echo "result=PORT04_OK" >> "$GITHUB_OUTPUT"

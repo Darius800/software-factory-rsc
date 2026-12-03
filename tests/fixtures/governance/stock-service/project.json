@@ -1,0 +1,118 @@
+{
+  "schema_version": "factory.project/v1",
+  "project": {
+    "id": "stock-service",
+    "name": "Stock Service"
+  },
+  "repository": "example-owner/stock-service",
+  "authorized_branch": "main",
+  "profile": "business",
+  "language": "undecided",
+  "adapter": "none",
+  "protected_paths": [
+    ".github/**",
+    ".factory/**",
+    "factory_governance/**",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".claude/**",
+    "CODEOWNERS",
+    ".gitleaks.toml",
+    ".gitleaksignore",
+    ".semgrep/**",
+    ".semgrepignore",
+    "osv-scanner.toml",
+    "**/*.lock",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml",
+    "factory_skills/**",
+    ".agents/**",
+    ".codex/**",
+    "**/.claude/**",
+    "**/.agents/**",
+    "**/.codex/**",
+    "**/AGENTS.md",
+    "**/CLAUDE.md",
+    "**/SKILL.md",
+    ".gitattributes",
+    "**/.gitattributes",
+    ".gitmodules"
+  ],
+  "agents": [
+    {
+      "role": "architect",
+      "identity": "factory-architect",
+      "kind": "model",
+      "provider": "anthropic",
+      "model": "claude-opus",
+      "model_family": "anthropic"
+    },
+    {
+      "role": "tester",
+      "identity": "factory-tester",
+      "kind": "model",
+      "provider": "opencode",
+      "model": "deepseek-v4.1-flash",
+      "model_family": "deepseek"
+    },
+    {
+      "role": "developer",
+      "identity": "factory-developer",
+      "kind": "model",
+      "provider": "anthropic",
+      "model": "claude-sonnet",
+      "model_family": "anthropic"
+    },
+    {
+      "role": "reviewer",
+      "identity": "factory-reviewer",
+      "kind": "model",
+      "provider": "openai",
+      "model": "codex",
+      "model_family": "openai"
+    },
+    {
+      "role": "auditor",
+      "identity": "factory-auditor",
+      "kind": "model",
+      "provider": "opencode",
+      "model": "mimo-v2.6-pro",
+      "model_family": "xiaomi"
+    },
+    {
+      "role": "executor",
+      "identity": "factory-executor",
+      "kind": "tool",
+      "provider": "deterministic",
+      "model": "factory-executor",
+      "model_family": "deterministic"
+    }
+  ],
+  "required_validations": [
+    "red_tests",
+    "green_tests",
+    "regression",
+    "gitleaks",
+    "semgrep",
+    "osv_scanner",
+    "review",
+    "audit",
+    "zizmor",
+    "coverage"
+  ],
+  "max_rework": 2,
+  "budget": {
+    "max_runs_per_day": 5,
+    "max_minutes_per_run": 60,
+    "max_agent_invocations_per_task": 8,
+    "max_output_tokens_per_invocation": 32000
+  },
+  "human_approval": {
+    "approvers": [
+      "example-owner"
+    ],
+    "min_approvals": 1,
+    "require_codeowner": false
+  },
+  "auto_merge": false
+}

@@ -1,0 +1,24 @@
+Caveman
+Copyright 2026 Julius Brussee
+
+The skill factory_skills/catalog/skills/caveman/1.0.0/SKILL.md is a derivative
+work of skills/caveman/SKILL.md from https://github.com/JuliusBrussee/caveman
+at revision e74a11ccdb38b98d15c9f9545787c907dd15f0ab (git blob
+9a94044529e5ee1576361c891b4a271504518e6f), licensed under the Apache License,
+Version 2.0. The full licence text is in LICENSE next to this file, copied
+byte for byte from that revision (git blob d645695673349e3947e8e5ae42332d0ac3164cd7).
+
+Changes made by the Software Factory (statement under Apache-2.0 section 4(b)):
+- Rewritten as a compact communication profile scoped to agent-to-agent
+  messages, repetitive reports and summaries.
+- Removed session persistence, slash commands, the mode aliases, the status
+  command and every reference to hooks or hook output.
+- Removed the reference to the caveman-compress skill.
+- Added rules that keep acceptance criteria, requirement and evidence
+  identifiers, errors, risks, uncertainties, structured data and required
+  technical explanations intact, and that keep contracts, evidence and
+  security findings in normal prose.
+
+This file is not the official Caveman skill and is not endorsed by its author.
+"Caveman" is a trademark of Julius Brussee; it is used here only to identify
+the upstream work.

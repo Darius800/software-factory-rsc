@@ -1,0 +1,4 @@
+title = "Software Factory Core gitleaks configuration"
+
+[extend]
+useDefault = true

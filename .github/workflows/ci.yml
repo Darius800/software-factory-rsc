@@ -1,0 +1,122 @@
+# Software Factory Core CI (FACTORY-FINAL-01 CP09).
+#
+# No third-party actions: the Core repository allows local actions only. The
+# source is fetched with git using the job's read-only token, passed for that
+# one command and never persisted.
+#
+# Linux runs everything for real: unit suites, the six pinned scanners
+# (FACTORY_REQUIRE_ALL_SCANNERS), the four toolchains (FACTORY_REQUIRE_ADAPTERS),
+# the OS sandbox and its adversarial cases (FACTORY_REQUIRE_SANDBOX). With those
+# flags a missing tool or sandbox is a failure, not a skip.
+name: ci
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux — full suite, real scanners, toolchains and sandbox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch exact commit
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q "$GITHUB_WORKSPACE/src"
+          cd "$GITHUB_WORKSPACE/src"
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch -q --depth 1 "https://github.com/$REPO" "$SHA"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SHA"
+      - name: Toolchain inventory
+        run: |
+          set -u
+          for t in python3 node npm java mvn gradle php composer git unshare setpriv prlimit; do
+            printf '%-9s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
+          done
+          python3 --version; java -version 2>&1 | head -1; php --version | head -1
+      - name: Install pinned scanners (checksum-verified)
+        id: scanners
+        working-directory: src
+        run: python3 -B -m factory_security.tools install "$RUNNER_TEMP/secbin"
+      - name: Install pnpm for trusted fixtures
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/factory-pnpm"
+          mkdir -p "$dir/bin"
+          curl --fail --silent --show-error --location https://registry.npmjs.org/pnpm/-/pnpm-10.23.0.tgz -o "$dir/pnpm.tgz"
+          expected='IcTlaYACrel+Tv6Li0qJqN48haN5GflX56DzDzj7xbvdBZgP/ikXmy+25uaRJC4JjZRdFgF3LK0P71+2QR4qSw=='
+          test "$(openssl dgst -sha512 -binary "$dir/pnpm.tgz" | base64 -w0)" = "$expected"
+          tar -xzf "$dir/pnpm.tgz" -C "$dir"
+          ln -s "$dir/package/bin/pnpm.cjs" "$dir/bin/pnpm"
+          test "$("$dir/bin/pnpm" --version)" = 10.23.0
+          printf '%s\n' "$dir/bin" >> "$GITHUB_PATH"
+      - name: Full test suite
+        working-directory: src
+        env:
+          FACTORY_SECURITY_BIN: ${{ runner.temp }}/secbin
+          FACTORY_REQUIRE_ALL_SCANNERS: "1"
+          FACTORY_REQUIRE_SANDBOX: "1"
+          FACTORY_REQUIRE_ADAPTERS: python,node,java,php
+          FACTORY_ADAPTER_NETWORK: "1"
+        run: python3 -B -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unittest.log"; test "${PIPESTATUS[0]}" = 0
+      - name: Skips must be justified
+        run: |
+          set -euo pipefail
+          grep -E "skipped '" "$RUNNER_TEMP/unittest.log" || true
+          if grep -E "skipped '" "$RUNNER_TEMP/unittest.log" | grep -vE "junctions are Windows only"; then
+            echo "::error::unexpected skips on Linux"; exit 1
+          fi
+      - name: DevSecOps self-scan (critical profile, base = main)
+        if: ${{ !cancelled() && steps.scanners.outcome == 'success' }}
+        working-directory: src
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/base" && cd "$RUNNER_TEMP/base"
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch -q --depth 1 "https://github.com/$REPO" main
+          git checkout -q FETCH_HEAD
+          cd "$GITHUB_WORKSPACE/src"
+          python3 -B -m factory_security.selfscan "$GITHUB_WORKSPACE/src" "$RUNNER_TEMP/base" "$RUNNER_TEMP/secbin" critical
+
+  windows:
+    name: Windows — unit suites
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch exact commit
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q src && cd src
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch -q --depth 1 "https://github.com/$REPO" "$SHA"
+          git checkout -q FETCH_HEAD
+      - name: Unit suites
+        shell: bash
+        working-directory: src
+        run: python -B -m unittest discover -s tests -v

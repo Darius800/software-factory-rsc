@@ -1,0 +1,35 @@
+{
+  "schema_version": "factory.registry/v1",
+  "projects": {
+    "sandbox": {
+      "contract": "sandbox.json",
+      "owner": "example-owner",
+      "installation_id_variable": "FACTORY_APP_INSTALLATION_ID",
+      "controller_refs": [
+        "refs/heads/feat/factory-final-01",
+        "refs/heads/main"
+      ],
+      "toolchain": "python-unittest",
+      "specifications": {
+        "email-normalization": {
+          "path": "SBX-0001.json",
+          "test_module": "factory_pilot.email",
+          "test_function": "normalize_email",
+          "boundary_inputs": {
+            "AC-3": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          }
+        },
+        "reading-clamp": {
+          "path": "SBX-0002.json",
+          "test_module": "factory_demo.reading",
+          "test_function": "clamp_reading"
+        }
+      },
+      "allowed_write": [
+        "factory_pilot/**",
+        "factory_demo/**",
+        "tests/**"
+      ]
+    }
+  }
+}

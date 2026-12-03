@@ -1,0 +1,98 @@
+{
+  "schema_version": "factory.spec/v1",
+  "spec_id": "INX-0001",
+  "title": "Validate stock item code length",
+  "source_issue": {
+    "repository": "example-owner/stock-service",
+    "number": 42
+  },
+  "repository": "example-owner/stock-service",
+  "base_branch": "main",
+  "base_sha": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "profile": "business",
+  "category": "feature",
+  "priority": "P2",
+  "objective": "Validate stock item code length.",
+  "requirements": {
+    "functional": [
+      {
+        "id": "REQ-1",
+        "text": "Reject item codes longer than 32 characters."
+      }
+    ],
+    "non_functional": [
+      {
+        "id": "NFR-1",
+        "text": "Validation adds no measurable latency to the request path."
+      }
+    ]
+  },
+  "scope": {
+    "write": [
+      "src/stock/items.py"
+    ],
+    "read": []
+  },
+  "exclusions": [
+    "No change to the persisted schema."
+  ],
+  "constraints": [
+    "Keep the public API backward compatible."
+  ],
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "requirement": "REQ-1",
+      "given": "a 33 character code",
+      "when": "the item is saved",
+      "then": "a validation error is returned"
+    },
+    {
+      "id": "AC-2",
+      "requirement": "NFR-1",
+      "given": "the existing benchmark",
+      "when": "the validation runs",
+      "then": "the median time grows by less than 1 ms"
+    }
+  ],
+  "security_requirements": [
+    {
+      "id": "SEC-1",
+      "text": "Treat the input as untrusted (ASVS V5)."
+    }
+  ],
+  "test_plan": {
+    "strategy": "Unit tests per acceptance criterion, written before the code.",
+    "cases": [
+      {
+        "acceptance_criterion": "AC-1",
+        "level": "unit",
+        "description": "Covers AC-1."
+      },
+      {
+        "acceptance_criterion": "AC-2",
+        "level": "integration",
+        "description": "Benchmark guard."
+      }
+    ]
+  },
+  "dependencies": [],
+  "risks": [
+    {
+      "id": "RISK-1",
+      "text": "Existing long names in production data.",
+      "mitigation": "Limit applies only to new writes."
+    }
+  ],
+  "rollback": {
+    "required": false,
+    "plan": null
+  },
+  "agents": {
+    "architect": "factory-architect",
+    "tester": "factory-tester",
+    "developer": "factory-developer",
+    "reviewer": "factory-reviewer",
+    "auditor": "factory-auditor"
+  }
+}

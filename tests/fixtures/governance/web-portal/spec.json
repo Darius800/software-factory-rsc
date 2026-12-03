@@ -1,0 +1,117 @@
+{
+  "schema_version": "factory.spec/v1",
+  "spec_id": "GUI-0042",
+  "title": "Validate maximum plan name length",
+  "source_issue": {
+    "repository": "example-owner/web-portal",
+    "number": 42
+  },
+  "repository": "example-owner/web-portal",
+  "base_branch": "main",
+  "base_sha": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "profile": "critical",
+  "category": "feature",
+  "priority": "P2",
+  "objective": "Validate maximum plan name length.",
+  "requirements": {
+    "functional": [
+      {
+        "id": "REQ-1",
+        "text": "Reject plan names longer than 128 characters."
+      },
+      {
+        "id": "REQ-2",
+        "text": "Accept existing plan names up to 128 characters unchanged."
+      }
+    ],
+    "non_functional": [
+      {
+        "id": "NFR-1",
+        "text": "Validation adds no measurable latency to the request path."
+      }
+    ]
+  },
+  "scope": {
+    "write": [
+      "plan_authority.py",
+      "tests/test_plan_authority_limits.py"
+    ],
+    "read": [
+      "schemas/**"
+    ]
+  },
+  "exclusions": [
+    "No change to the persisted schema."
+  ],
+  "constraints": [
+    "Keep the public API backward compatible."
+  ],
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "requirement": "REQ-1",
+      "given": "a 129 character name",
+      "when": "the plan is validated",
+      "then": "PlanValidationError is raised"
+    },
+    {
+      "id": "AC-2",
+      "requirement": "REQ-2",
+      "given": "a 128 character name",
+      "when": "the plan is validated",
+      "then": "the name is accepted unchanged"
+    },
+    {
+      "id": "AC-3",
+      "requirement": "NFR-1",
+      "given": "the existing benchmark",
+      "when": "the validation runs",
+      "then": "the median time grows by less than 1 ms"
+    }
+  ],
+  "security_requirements": [
+    {
+      "id": "SEC-1",
+      "text": "Treat the input as untrusted (ASVS V5)."
+    }
+  ],
+  "test_plan": {
+    "strategy": "Unit tests per acceptance criterion, written before the code.",
+    "cases": [
+      {
+        "acceptance_criterion": "AC-1",
+        "level": "unit",
+        "description": "Covers AC-1."
+      },
+      {
+        "acceptance_criterion": "AC-2",
+        "level": "unit",
+        "description": "Covers AC-2."
+      },
+      {
+        "acceptance_criterion": "AC-3",
+        "level": "integration",
+        "description": "Benchmark guard."
+      }
+    ]
+  },
+  "dependencies": [],
+  "risks": [
+    {
+      "id": "RISK-1",
+      "text": "Existing long names in production data.",
+      "mitigation": "Limit applies only to new writes."
+    }
+  ],
+  "rollback": {
+    "required": true,
+    "plan": "Revert the merge commit; no data migration involved."
+  },
+  "agents": {
+    "architect": "factory-architect",
+    "tester": "factory-tester",
+    "developer": "factory-developer",
+    "reviewer": "factory-reviewer",
+    "auditor": "factory-auditor"
+  }
+}

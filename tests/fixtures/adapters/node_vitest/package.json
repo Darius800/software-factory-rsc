@@ -1,0 +1,8 @@
+{
+  "name": "textnorm-vitest",
+  "version": "0.1.0",
+  "private": true,
+  "devDependencies": {
+    "vitest": "5.1.2"
+  }
+}

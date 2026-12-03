@@ -1,0 +1,26 @@
+name: Verify Factory engine
+description: Verify the complete pinned Factory runtime before using it in a trusted job.
+inputs:
+  core-sha:
+    description: Full SHA matching the action reference.
+    required: true
+  manifest-sha256:
+    description: SHA-256 of the approved versioned runtime manifest.
+    required: true
+outputs:
+  runtime-root:
+    description: Verified Core runtime path for subsequent trusted steps in this job.
+    value: ${{ steps.verify.outputs.runtime-root }}
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      env:
+        CORE_SHA: ${{ inputs.core-sha }}
+        MANIFEST_SHA: ${{ inputs.manifest-sha256 }}
+      run: |
+        set -euo pipefail
+        python3 -I -B "$GITHUB_ACTION_PATH/verify.py" "$CORE_SHA" "$MANIFEST_SHA"
+        root="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd -P)"
+        printf 'runtime-root=%s\n' "$root" >> "$GITHUB_OUTPUT"

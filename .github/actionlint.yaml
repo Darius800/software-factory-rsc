@@ -1,0 +1,8 @@
+# actionlint 1.7.12 predates the documented job.workflow_* context properties
+# (https://docs.github.com/en/actions/reference/workflows-and-actions/contexts).
+# Ignore only that false positive, only in this file. At runtime the workflow
+# fails closed if any of these properties is empty.
+paths:
+  .github/workflows/secure-portability.yml:
+    ignore:
+      - 'property "workflow_(sha|repository|file_path)" is not defined in object type'

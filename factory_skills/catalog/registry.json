@@ -1,0 +1,581 @@
+{
+  "schema_version": "factory.skills-registry/v1",
+  "registry_version": 1,
+  "skills": [
+    {
+      "id": "asdd",
+      "version": "1.0.0",
+      "description": "Architect skill. Draft a Factory specification (factory.spec/v1) from an issue so a human can approve it. Use in the specification phase before any test or code exists.",
+      "provenance": {
+        "source": "internal",
+        "license": "LicenseRef-Factory-Internal",
+        "upstream": null,
+        "attribution": null
+      },
+      "files": [
+        {
+          "path": "skills/asdd/1.0.0/SKILL.md",
+          "sha256": "14963479aafa595dbb269c3c659805f2488558fb7f46de1aaef15be8463c9355",
+          "bytes": 2743
+        }
+      ],
+      "roles": [
+        "architect"
+      ],
+      "phases": [
+        "specification"
+      ],
+      "profiles": [
+        "standard",
+        "business",
+        "critical"
+      ],
+      "languages": [
+        "any"
+      ],
+      "capabilities": [
+        "read_spec",
+        "read_repository",
+        "emit_report"
+      ],
+      "delivery": [
+        "claude-native",
+        "inject"
+      ],
+      "priority": 90,
+      "requires": [],
+      "conflicts": [],
+      "max_context_bytes": 4096,
+      "mandatory": [
+        {
+          "roles": [
+            "architect"
+          ],
+          "phases": [
+            "specification"
+          ]
+        }
+      ],
+      "approval": {
+        "state": "approved",
+        "authority": "core-registry-digest",
+        "reference": "FACTORY-CORE-05A"
+      }
+    },
+    {
+      "id": "caveman",
+      "version": "1.0.0",
+      "description": "Compact communication profile for agent-to-agent messages, repetitive reports and summaries. Derived from the Caveman skill (Apache-2.0); not the official Caveman. Never applies to contracts, evidence, security findings or text a human must approve.",
+      "provenance": {
+        "source": "derived",
+        "license": "Apache-2.0",
+        "upstream": {
+          "repository": "JuliusBrussee/caveman",
+          "revision": "e74a11ccdb38b98d15c9f9545787c907dd15f0ab",
+          "path": "skills/caveman/SKILL.md",
+          "blob_sha": "9a94044529e5ee1576361c891b4a271504518e6f",
+          "license": "Apache-2.0",
+          "license_files": [
+            {
+              "path": "third_party/caveman/LICENSE",
+              "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+              "bytes": 11358
+            },
+            {
+              "path": "third_party/caveman/NOTICE",
+              "sha256": "d302fe0d95f6ed54b808c2f1e9dc6c49a00f8fe2e123eb66900609ecee15b847",
+              "bytes": 1311
+            }
+          ]
+        },
+        "attribution": "Derived from Caveman by Julius Brussee (Apache-2.0); modified; not the official Caveman."
+      },
+      "files": [
+        {
+          "path": "skills/caveman/1.0.0/SKILL.md",
+          "sha256": "9935c2e1698a1fa6bca7b0f47efa9f9262180c8097a2a9ef186d6491e81e90a7",
+          "bytes": 2178
+        }
+      ],
+      "roles": [
+        "architect",
+        "tester",
+        "developer",
+        "reviewer",
+        "auditor"
+      ],
+      "phases": [
+        "specification",
+        "tests",
+        "implementation",
+        "review",
+        "audit"
+      ],
+      "profiles": [
+        "standard",
+        "business",
+        "critical"
+      ],
+      "languages": [
+        "any"
+      ],
+      "capabilities": [
+        "emit_report"
+      ],
+      "delivery": [
+        "claude-native",
+        "inject"
+      ],
+      "priority": 20,
+      "requires": [],
+      "conflicts": [],
+      "max_context_bytes": 4096,
+      "mandatory": [],
+      "approval": {
+        "state": "approved",
+        "authority": "core-registry-digest",
+        "reference": "FACTORY-CORE-05A"
+      }
+    },
+    {
+      "id": "find-skills",
+      "version": "1.0.0",
+      "description": "Look up skills in the local approved Factory catalog when a task might need one. Read-only. Never installs, downloads or enables anything.",
+      "provenance": {
+        "source": "internal",
+        "license": "LicenseRef-Factory-Internal",
+        "upstream": null,
+        "attribution": null
+      },
+      "files": [
+        {
+          "path": "skills/find-skills/1.0.0/SKILL.md",
+          "sha256": "a863334cd59dca0fb72ff1c5e618c0645ffd666d32bfd060deed6cf4f92777c0",
+          "bytes": 1195
+        }
+      ],
+      "roles": [
+        "architect",
+        "developer"
+      ],
+      "phases": [
+        "specification",
+        "implementation"
+      ],
+      "profiles": [
+        "standard",
+        "business",
+        "critical"
+      ],
+      "languages": [
+        "any"
+      ],
+      "capabilities": [
+        "read_catalog",
+        "emit_report"
+      ],
+      "delivery": [
+        "claude-native",
+        "inject"
+      ],
+      "priority": 10,
+      "requires": [],
+      "conflicts": [],
+      "max_context_bytes": 4096,
+      "mandatory": [],
+      "approval": {
+        "state": "approved",
+        "authority": "core-registry-digest",
+        "reference": "FACTORY-CORE-05A"
+      }
+    },
+    {
+      "id": "grill-me",
+      "version": "1.0.0",
+      "description": "Interview the human to remove ambiguity from a draft specification before approval. Use in the specification phase. Produces questions only; never answers or approves on the human's behalf.",
+      "provenance": {
+        "source": "internal",
+        "license": "LicenseRef-Factory-Internal",
+        "upstream": null,
+        "attribution": null
+      },
+      "files": [
+        {
+          "path": "skills/grill-me/1.0.0/SKILL.md",
+          "sha256": "5db5650d3650e49c8bcf6af37008824cbcd62dc4d3f264cc1dc0a65a5eff33cf",
+          "bytes": 1768
+        }
+      ],
+      "roles": [
+        "architect"
+      ],
+      "phases": [
+        "specification"
+      ],
+      "profiles": [
+        "standard",
+        "business",
+        "critical"
+      ],
+      "languages": [
+        "any"
+      ],
+      "capabilities": [
+        "read_spec",
+        "ask_human",
+        "emit_report"
+      ],
+      "delivery": [
+        "claude-native",
+        "inject"
+      ],
+      "priority": 70,
+      "requires": [
+        "asdd"
+      ],
+      "conflicts": [],
+      "max_context_bytes": 4096,
+      "mandatory": [],
+      "approval": {
+        "state": "approved",
+        "authority": "core-registry-digest",
+        "reference": "FACTORY-CORE-05A"
+      }
+    },
+    {
+      "id": "secure-coding",
+      "version": "1.0.0",
+      "description": "Secure coding rules for implementation and code review. Use when writing or reviewing code in Python, TypeScript, Java or PHP.",
+      "provenance": {
+        "source": "internal",
+        "license": "LicenseRef-Factory-Internal",
+        "upstream": null,
+        "attribution": null
+      },
+      "files": [
+        {
+          "path": "skills/secure-coding/1.0.0/SKILL.md",
+          "sha256": "84b78778b1d7495d724211f85a994bf32123a558b8c37acff694f84cadb556da",
+          "bytes": 3040
+        }
+      ],
+      "roles": [
+        "developer",
+        "reviewer",
+        "auditor"
+      ],
+      "phases": [
+        "implementation",
+        "review",
+        "audit"
+      ],
+      "profiles": [
+        "standard",
+        "business",
+        "critical"
+      ],
+      "languages": [
+        "any"
+      ],
+      "capabilities": [
+        "read_spec",
+        "read_repository",
+        "emit_report"
+      ],
+      "delivery": [
+        "claude-native",
+        "inject",
+        "codex-review"
+      ],
+      "priority": 100,
+      "requires": [],
+      "conflicts": [],
+      "max_context_bytes": 6144,
+      "mandatory": [
+        {
+          "roles": [
+            "developer"
+          ],
+          "phases": [
+            "implementation"
+          ]
+        },
+        {
+          "roles": [
+            "reviewer"
+          ],
+          "phases": [
+            "review"
+          ]
+        }
+      ],
+      "approval": {
+        "state": "approved",
+        "authority": "core-registry-digest",
+        "reference": "FACTORY-CORE-05A"
+      }
+    },
+    {
+      "id": "security-audit",
+      "version": "1.0.0",
+      "description": "Security checklist for the code reviewer (review phase) and the independent auditor (audit phase). Produces one verdict object that the pipeline wraps into review or audit evidence.",
+      "provenance": {
+        "source": "internal",
+        "license": "LicenseRef-Factory-Internal",
+        "upstream": null,
+        "attribution": null
+      },
+      "files": [
+        {
+          "path": "skills/security-audit/1.0.0/SKILL.md",
+          "sha256": "82e42c75019d13c76e9539d2a635a98c41fa2b10b87e7f64239b485c82c07239",
+          "bytes": 2433
+        }
+      ],
+      "roles": [
+        "reviewer",
+        "auditor"
+      ],
+      "phases": [
+        "review",
+        "audit"
+      ],
+      "profiles": [
+        "standard",
+        "business",
+        "critical"
+      ],
+      "languages": [
+        "any"
+      ],
+      "capabilities": [
+        "read_spec",
+        "read_repository",
+        "emit_verdict"
+      ],
+      "delivery": [
+        "claude-native",
+        "inject",
+        "codex-review"
+      ],
+      "priority": 100,
+      "requires": [],
+      "conflicts": [],
+      "max_context_bytes": 4096,
+      "mandatory": [
+        {
+          "roles": [
+            "auditor"
+          ],
+          "phases": [
+            "audit"
+          ]
+        },
+        {
+          "roles": [
+            "reviewer"
+          ],
+          "phases": [
+            "review"
+          ],
+          "profiles": [
+            "business",
+            "critical"
+          ]
+        }
+      ],
+      "approval": {
+        "state": "approved",
+        "authority": "core-registry-digest",
+        "reference": "FACTORY-CORE-05A"
+      }
+    },
+    {
+      "id": "tdd",
+      "version": "1.0.0",
+      "description": "Test-first workflow bound to acceptance criteria. Use when writing tests before code (tester) and when implementing against those tests (developer).",
+      "provenance": {
+        "source": "internal",
+        "license": "LicenseRef-Factory-Internal",
+        "upstream": null,
+        "attribution": null
+      },
+      "files": [
+        {
+          "path": "skills/tdd/1.0.0/SKILL.md",
+          "sha256": "3d42e374ef8ab285c4c99e57c79858a1177057bd6e309e5a787575e6bc07cd68",
+          "bytes": 1916
+        }
+      ],
+      "roles": [
+        "tester",
+        "developer"
+      ],
+      "phases": [
+        "tests",
+        "implementation"
+      ],
+      "profiles": [
+        "standard",
+        "business",
+        "critical"
+      ],
+      "languages": [
+        "any"
+      ],
+      "capabilities": [
+        "read_spec",
+        "read_repository",
+        "emit_report"
+      ],
+      "delivery": [
+        "claude-native",
+        "inject"
+      ],
+      "priority": 95,
+      "requires": [],
+      "conflicts": [],
+      "max_context_bytes": 4096,
+      "mandatory": [
+        {
+          "roles": [
+            "tester"
+          ],
+          "phases": [
+            "tests"
+          ]
+        },
+        {
+          "roles": [
+            "developer"
+          ],
+          "phases": [
+            "implementation"
+          ]
+        }
+      ],
+      "approval": {
+        "state": "approved",
+        "authority": "core-registry-digest",
+        "reference": "FACTORY-CORE-05A"
+      }
+    },
+    {
+      "id": "threat-modeling",
+      "version": "1.0.0",
+      "description": "Short STRIDE threat model of a change. Use for critical-profile and security-category tasks, during specification, implementation or audit.",
+      "provenance": {
+        "source": "internal",
+        "license": "LicenseRef-Factory-Internal",
+        "upstream": null,
+        "attribution": null
+      },
+      "files": [
+        {
+          "path": "skills/threat-modeling/1.0.0/SKILL.md",
+          "sha256": "e543096a6b67edfeeb4932f93a14c163cfbfd701771c483cd80ea81cc8a11ab5",
+          "bytes": 1293
+        }
+      ],
+      "roles": [
+        "architect",
+        "developer",
+        "reviewer",
+        "auditor"
+      ],
+      "phases": [
+        "specification",
+        "implementation",
+        "review",
+        "audit"
+      ],
+      "profiles": [
+        "standard",
+        "business",
+        "critical"
+      ],
+      "languages": [
+        "any"
+      ],
+      "capabilities": [
+        "read_spec",
+        "read_repository",
+        "emit_report"
+      ],
+      "delivery": [
+        "claude-native",
+        "inject",
+        "codex-review"
+      ],
+      "priority": 85,
+      "requires": [],
+      "conflicts": [],
+      "max_context_bytes": 4096,
+      "mandatory": [
+        {
+          "roles": [
+            "auditor"
+          ],
+          "phases": [
+            "audit"
+          ],
+          "profiles": [
+            "critical"
+          ]
+        },
+        {
+          "roles": [
+            "auditor"
+          ],
+          "phases": [
+            "audit"
+          ],
+          "risks_any": [
+            "category:security"
+          ]
+        },
+        {
+          "roles": [
+            "auditor"
+          ],
+          "phases": [
+            "audit"
+          ],
+          "profiles": [
+            "business"
+          ],
+          "risks_any": [
+            "risks"
+          ]
+        },
+        {
+          "roles": [
+            "architect"
+          ],
+          "phases": [
+            "specification"
+          ],
+          "profiles": [
+            "critical"
+          ]
+        },
+        {
+          "roles": [
+            "developer"
+          ],
+          "phases": [
+            "implementation"
+          ],
+          "profiles": [
+            "critical"
+          ]
+        }
+      ],
+      "approval": {
+        "state": "approved",
+        "authority": "core-registry-digest",
+        "reference": "FACTORY-CORE-05A"
+      }
+    }
+  ]
+}

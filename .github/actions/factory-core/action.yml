@@ -1,0 +1,126 @@
+name: Factory Core
+description: Verifies and runs the Python core component shipped by example-owner/software-factory.
+
+inputs:
+  authorized-sha:
+    description: Full 40-char Core commit SHA approved by the caller; must equal the uses ref.
+    required: true
+  expected-manifest-sha256:
+    description: Approved sha256 of MANIFEST.sha256, pinned by the caller.
+    required: true
+
+outputs:
+  result:
+    description: FACTORY_CORE_OK only when every check below ran and passed.
+    value: ${{ steps.result.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - name: Verify action identity
+      id: location
+      shell: bash
+      env:
+        AUTHORIZED: ${{ inputs.authorized-sha }}
+        CTX_REF: ${{ github.action_ref }}
+        CTX_REPO: ${{ github.action_repository }}
+      run: |
+        set -euo pipefail
+        python3 -B -E -s "$GITHUB_ACTION_PATH/factory_core/integrity.py" \
+          location "$GITHUB_ACTION_PATH" "example-owner/software-factory" "$AUTHORIZED"
+        # Mandatory: the location check above. Secondary: these contexts may be empty
+        # inside composite actions, so they are enforced only when present.
+        if [ -n "$CTX_REF" ] && [ "$CTX_REF" != "$AUTHORIZED" ]; then
+          echo "github.action_ref differs from authorized sha" >&2; exit 1
+        fi
+        if [ -n "$CTX_REPO" ] && [ "$CTX_REPO" != "example-owner/software-factory" ]; then
+          echo "github.action_repository differs from Core" >&2; exit 1
+        fi
+        echo "action_context_ref_present=$([ -n "$CTX_REF" ] && echo true || echo false)"
+        echo "ok=LOCATION_OK" >> "$GITHUB_OUTPUT"
+
+    - name: Verify component integrity
+      id: integrity
+      shell: bash
+      env:
+        EXPECTED: ${{ inputs.expected-manifest-sha256 }}
+      run: |
+        set -euo pipefail
+        python3 -B -E -s "$GITHUB_ACTION_PATH/factory_core/integrity.py" \
+          verify "$GITHUB_ACTION_PATH" "$EXPECTED"
+        echo "ok=INTEGRITY_OK" >> "$GITHUB_OUTPUT"
+
+    - name: Run core module
+      id: module
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$(cd "$GITHUB_ACTION_PATH" && python3 -B -E -s -m factory_core.probe)"
+        echo "$out"
+        case "$out" in
+          FACTORY_CORE_MODULE_OK*) echo "ok=MODULE_OK" >> "$GITHUB_OUTPUT" ;;
+          *) echo "unexpected module output" >&2; exit 1 ;;
+        esac
+
+    - name: Negative integrity tests
+      id: negative
+      shell: bash
+      env:
+        EXPECTED: ${{ inputs.expected-manifest-sha256 }}
+      run: |
+        set -euo pipefail
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        tool="$GITHUB_ACTION_PATH/factory_core/integrity.py"
+        verify() { python3 -B -E -s "$tool" verify "$1" "$2"; }
+        expect_reject() {
+          if verify "$1" "$2" 2>/dev/null; then
+            echo "NOT REJECTED: $3" >&2
+            exit 1
+          fi
+          echo "rejected as expected: $3"
+        }
+        fresh() { rm -rf "$tmp/c"; cp -R "$GITHUB_ACTION_PATH" "$tmp/c"; }
+
+        fresh; printf '\n# tampered\n' >> "$tmp/c/factory_core/probe.py"
+        expect_reject "$tmp/c" "$EXPECTED" "modified module"
+
+        fresh; echo 'print(1)' > "$tmp/c/factory_core/extra.py"
+        expect_reject "$tmp/c" "$EXPECTED" "unlisted file"
+
+        fresh; rm "$tmp/c/factory_core/__init__.py"
+        expect_reject "$tmp/c" "$EXPECTED" "missing file"
+
+        fresh; printf '\n# tampered\n' >> "$tmp/c/factory_core/probe.py"
+        python3 -B -E -s "$tool" build "$tmp/c" > "$tmp/m"
+        mv "$tmp/m" "$tmp/c/MANIFEST.sha256"
+        expect_reject "$tmp/c" "$EXPECTED" "modified module with regenerated manifest"
+
+        fresh
+        expect_reject "$tmp/c" "$(printf '0%.0s' $(seq 64))" "untrusted manifest digest"
+
+        if python3 -B -E -s "$tool" location "$GITHUB_ACTION_PATH" "example-owner/software-factory" \
+          "$(printf 'a%.0s' $(seq 40))" 2>/dev/null; then
+          echo "NOT REJECTED: unauthorized sha" >&2; exit 1
+        fi
+        echo "rejected as expected: unauthorized sha"
+
+        fresh
+        verify "$tmp/c" "$EXPECTED" >/dev/null
+        echo "ok=NEGATIVE_TESTS_OK" >> "$GITHUB_OUTPUT"
+
+    - name: Result
+      id: result
+      shell: bash
+      env:
+        LOCATION: ${{ steps.location.outputs.ok }}
+        INTEGRITY: ${{ steps.integrity.outputs.ok }}
+        MODULE: ${{ steps.module.outputs.ok }}
+        NEGATIVE: ${{ steps.negative.outputs.ok }}
+      run: |
+        set -euo pipefail
+        test "$LOCATION" = LOCATION_OK
+        test "$INTEGRITY" = INTEGRITY_OK
+        test "$MODULE" = MODULE_OK
+        test "$NEGATIVE" = NEGATIVE_TESTS_OK
+        echo "result=FACTORY_CORE_OK" >> "$GITHUB_OUTPUT"

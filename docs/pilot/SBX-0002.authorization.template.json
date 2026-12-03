@@ -1,0 +1,25 @@
+{
+  "schema_version": "factory.authorization/v1",
+  "authorizer": {
+    "login": "example-owner",
+    "kind": "human"
+  },
+  "repository": "example-owner/factory-sandbox",
+  "issue": 6,
+  "base_sha": "1234567890abcdef1234567890abcdef12345678",
+  "spec_id": "SBX-0002",
+  "spec_digest": "sha256:d93f298791b54f601e04f88463f903125264357417fe0484a5efefe150e8d20d",
+  "project_digest": "sha256:bb0f210aaba8d2166d57f3955d8e8ad98bdabed9aea87ae0d8c20c08a5272acc",
+  "policy_digest": "sha256:aa23b20680802dc4ab903444c547bd96b8e15e22d5b0d535c54f364bd385dba3",
+  "nonce": null,
+  "issued_at": null,
+  "expires_at": null,
+  "operations": [
+    "generate_tests",
+    "implement",
+    "verify",
+    "review",
+    "audit",
+    "publish_branch"
+  ]
+}

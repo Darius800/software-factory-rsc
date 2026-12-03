@@ -1,0 +1,3 @@
+# Core actionlint configuration: no ignores.
+self-hosted-runner:
+  labels: []

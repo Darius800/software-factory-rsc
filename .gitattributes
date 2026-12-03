@@ -1,0 +1,5 @@
+# Hashed component files must be byte-identical across platforms.
+.github/actions/factory-core/** -text
+.github/actions/factory-engine/** text eol=lf
+factory_*/** text eol=lf
+factory_skills/catalog/** -text

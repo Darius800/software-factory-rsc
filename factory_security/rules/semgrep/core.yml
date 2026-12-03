@@ -1,0 +1,106 @@
+# Software Factory Core Semgrep rules (Semgrep CE, local only, no registry fetch).
+# Candidates cannot add, remove or suppress these rules (--disable-nosem).
+rules:
+  - id: python-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: eval/exec on a non-literal value can execute attacker-controlled code.
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: exec($X)
+      - pattern-not: eval("...")
+      - pattern-not: exec("...")
+  - id: python-subprocess-shell
+    languages: [python]
+    severity: ERROR
+    message: subprocess with shell=True enables command injection; pass an argument list.
+    pattern-either:
+      - pattern: subprocess.$F(..., shell=True, ...)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+  - id: python-unsafe-deserialization
+    languages: [python]
+    severity: ERROR
+    message: Deserializing untrusted data with pickle/marshal or yaml.load executes code.
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: marshal.loads(...)
+      - pattern: yaml.load($X)
+      - pattern: yaml.unsafe_load(...)
+  - id: python-weak-random-secret
+    languages: [python]
+    severity: WARNING
+    message: random is not a secure source for tokens; use secrets.
+    pattern-either:
+      - pattern: random.random()
+      - pattern: random.randint(...)
+      - pattern: random.choice(...)
+  - id: python-sql-format
+    languages: [python]
+    severity: ERROR
+    message: SQL built by string formatting; use parameterized queries.
+    pattern-either:
+      - pattern: $CUR.execute("..." % $X, ...)
+      - pattern: $CUR.execute("..." % $X)
+      - pattern: $CUR.execute(f"...", ...)
+      - pattern: $CUR.execute(f"...")
+      - pattern: $CUR.execute("..." + $X, ...)
+      - pattern: $CUR.execute("..." + $X)
+  - id: js-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: eval / new Function executes arbitrary code.
+    pattern-either:
+      - pattern: eval($X)
+      - pattern: new Function(...)
+  - id: js-child-process-exec
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: child_process.exec runs a shell; use execFile with an argument array.
+    pattern-either:
+      - pattern: require("child_process").exec(...)
+      - pattern: $CP.exec($CMD, ...)
+      - pattern: execSync(...)
+  - id: js-inner-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Assigning to innerHTML with dynamic data enables XSS.
+    patterns:
+      - pattern: $EL.innerHTML = $X
+      - pattern-not: $EL.innerHTML = "..."
+  - id: php-code-exec
+    languages: [php]
+    severity: ERROR
+    message: eval/system/unserialize on request data enables code execution.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: system(...)
+      - pattern: shell_exec(...)
+      - pattern: exec(...)
+      - pattern: passthru(...)
+      - pattern: unserialize($_GET[...])
+      - pattern: unserialize($_POST[...])
+      - pattern: unserialize($_REQUEST[...])
+  - id: php-include-input
+    languages: [php]
+    severity: ERROR
+    message: include/require with request data enables file inclusion.
+    pattern-either:
+      - pattern: include($_GET[...]);
+      - pattern: require($_GET[...]);
+      - pattern: include_once($_GET[...]);
+      - pattern: require_once($_GET[...]);
+  - id: java-runtime-exec
+    languages: [java]
+    severity: ERROR
+    message: Runtime.exec with a concatenated command enables command injection.
+    pattern-either:
+      - pattern: Runtime.getRuntime().exec($A + $B)
+      - pattern: Runtime.getRuntime().exec("..." + $B)
+  - id: java-object-input-stream
+    languages: [java]
+    severity: ERROR
+    message: ObjectInputStream.readObject on untrusted data enables deserialization attacks.
+    pattern: (java.io.ObjectInputStream $S).readObject()

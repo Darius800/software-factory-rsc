@@ -1,0 +1,121 @@
+{
+  "schema_version": "factory.spec/v1",
+  "spec_id": "SBX-0001",
+  "title": "Normalize and validate email addresses",
+  "source_issue": {
+    "repository": "example-owner/factory-sandbox",
+    "number": 1
+  },
+  "repository": "example-owner/factory-sandbox",
+  "base_branch": "main",
+  "base_sha": "1234567890abcdef1234567890abcdef12345678",
+  "profile": "standard",
+  "category": "feature",
+  "priority": "P3",
+  "objective": "Provide a function that returns a canonical form of an email address or rejects invalid input.",
+  "requirements": {
+    "functional": [
+      {
+        "id": "REQ-1",
+        "text": "normalize_email(value) strips surrounding whitespace and lower-cases the address."
+      },
+      {
+        "id": "REQ-2",
+        "text": "normalize_email(value) raises ValueError when the value has no single @, an empty local part or domain, inner whitespace, or more than 254 characters."
+      },
+      {
+        "id": "REQ-3",
+        "text": "normalize_email(value) raises TypeError when the value is not a string."
+      }
+    ],
+    "non_functional": []
+  },
+  "scope": {
+    "write": [
+      "factory_pilot/__init__.py",
+      "factory_pilot/email.py",
+      "tests/test_email.py"
+    ],
+    "read": []
+  },
+  "exclusions": [
+    "No network access, DNS lookup or deliverability check."
+  ],
+  "constraints": [
+    "Standard library only."
+  ],
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "requirement": "REQ-1",
+      "given": "the value '  Alice@Example.COM '",
+      "when": "normalize_email is called",
+      "then": "it returns 'alice@example.com'"
+    },
+    {
+      "id": "AC-2",
+      "requirement": "REQ-2",
+      "given": "the value 'alice.example.com'",
+      "when": "normalize_email is called",
+      "then": "it raises ValueError"
+    },
+    {
+      "id": "AC-3",
+      "requirement": "REQ-2",
+      "given": "a syntactically valid address of 255 characters",
+      "when": "normalize_email is called",
+      "then": "it raises ValueError"
+    },
+    {
+      "id": "AC-4",
+      "requirement": "REQ-3",
+      "given": "the integer 5",
+      "when": "normalize_email is called",
+      "then": "it raises TypeError"
+    }
+  ],
+  "security_requirements": [
+    {
+      "id": "SEC-1",
+      "text": "Treat the input as untrusted data; never evaluate or execute it."
+    }
+  ],
+  "test_plan": {
+    "strategy": "Oracle acceptance cases per criterion plus unit tests written before the code.",
+    "cases": [
+      {
+        "acceptance_criterion": "AC-1",
+        "level": "unit",
+        "description": "Covers AC-1."
+      },
+      {
+        "acceptance_criterion": "AC-2",
+        "level": "unit",
+        "description": "Covers AC-2."
+      },
+      {
+        "acceptance_criterion": "AC-3",
+        "level": "unit",
+        "description": "Covers AC-3."
+      },
+      {
+        "acceptance_criterion": "AC-4",
+        "level": "unit",
+        "description": "Covers AC-4."
+      }
+    ]
+  },
+  "dependencies": [],
+  "risks": [],
+  "rollback": {
+    "required": false,
+    "plan": null
+  },
+  "agents": {
+    "architect": "factory-architect",
+    "tester": "factory-tester",
+    "developer": "factory-developer",
+    "reviewer": "factory-reviewer",
+    "auditor": "factory-auditor"
+  }
+}

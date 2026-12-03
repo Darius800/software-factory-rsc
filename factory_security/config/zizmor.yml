@@ -1,0 +1,2 @@
+# Core zizmor configuration: default audits, nothing disabled.
+rules: {}

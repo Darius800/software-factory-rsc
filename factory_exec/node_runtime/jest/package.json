@@ -1,0 +1,12 @@
+{
+  "name": "textnorm-jest",
+  "version": "0.1.0",
+  "private": true,
+  "devDependencies": {
+    "jest": "30.5.2"
+  },
+  "overrides": {
+    "glob": "14.0.6",
+    "minimatch": "11.0.9"
+  }
+}

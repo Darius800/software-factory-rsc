@@ -1,0 +1,156 @@
+{
+  "schema_version": "factory.spec/v1",
+  "spec_id": "SBX-0002",
+  "title": "Clamp integer readings",
+  "source_issue": {
+    "repository": "example-owner/factory-sandbox",
+    "number": 6
+  },
+  "repository": "example-owner/factory-sandbox",
+  "base_branch": "main",
+  "base_sha": "1234567890abcdef1234567890abcdef12345678",
+  "profile": "standard",
+  "category": "feature",
+  "priority": "P3",
+  "objective": "Clamp an integer reading to the inclusive range 0 to 100.",
+  "requirements": {
+    "functional": [
+      {
+        "id": "REQ-1",
+        "text": "clamp_reading(value) returns 0 below 0 and 100 above 100."
+      },
+      {
+        "id": "REQ-2",
+        "text": "clamp_reading(value) returns the original integer in the inclusive range."
+      },
+      {
+        "id": "REQ-3",
+        "text": "clamp_reading(value) raises TypeError for non-integers, including booleans."
+      }
+    ],
+    "non_functional": []
+  },
+  "scope": {
+    "write": [
+      "factory_demo/reading.py",
+      "tests/test_reading.py"
+    ],
+    "read": []
+  },
+  "exclusions": [
+    "No network, dependencies, deployment or merge."
+  ],
+  "constraints": [
+    "Standard library only."
+  ],
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "requirement": "REQ-1",
+      "given": "the integer -1",
+      "when": "clamp_reading is called",
+      "then": "it returns 0"
+    },
+    {
+      "id": "AC-2",
+      "requirement": "REQ-1",
+      "given": "the integer 101",
+      "when": "clamp_reading is called",
+      "then": "it returns 100"
+    },
+    {
+      "id": "AC-3",
+      "requirement": "REQ-2",
+      "given": "the integer 42",
+      "when": "clamp_reading is called",
+      "then": "it returns 42"
+    },
+    {
+      "id": "AC-4",
+      "requirement": "REQ-3",
+      "given": "the boolean true",
+      "when": "clamp_reading is called",
+      "then": "it raises TypeError"
+    },
+    {
+      "id": "AC-5",
+      "requirement": "REQ-2",
+      "given": "the integer 0",
+      "when": "clamp_reading is called",
+      "then": "it returns 0"
+    },
+    {
+      "id": "AC-6",
+      "requirement": "REQ-2",
+      "given": "the integer 100",
+      "when": "clamp_reading is called",
+      "then": "it returns 100"
+    },
+    {
+      "id": "AC-7",
+      "requirement": "REQ-3",
+      "given": "the string '42'",
+      "when": "clamp_reading is called",
+      "then": "it raises TypeError"
+    }
+  ],
+  "security_requirements": [
+    {
+      "id": "SEC-1",
+      "text": "Treat the input as untrusted data; never evaluate or execute it."
+    }
+  ],
+  "test_plan": {
+    "strategy": "Oracle acceptance cases per criterion plus unit tests written before the code.",
+    "cases": [
+      {
+        "acceptance_criterion": "AC-1",
+        "level": "unit",
+        "description": "the integer -1: it returns 0"
+      },
+      {
+        "acceptance_criterion": "AC-2",
+        "level": "unit",
+        "description": "the integer 101: it returns 100"
+      },
+      {
+        "acceptance_criterion": "AC-3",
+        "level": "unit",
+        "description": "the integer 42: it returns 42"
+      },
+      {
+        "acceptance_criterion": "AC-4",
+        "level": "unit",
+        "description": "the boolean true: it raises TypeError"
+      },
+      {
+        "acceptance_criterion": "AC-5",
+        "level": "unit",
+        "description": "the integer 0: it returns 0"
+      },
+      {
+        "acceptance_criterion": "AC-6",
+        "level": "unit",
+        "description": "the integer 100: it returns 100"
+      },
+      {
+        "acceptance_criterion": "AC-7",
+        "level": "unit",
+        "description": "the string '42': it raises TypeError"
+      }
+    ]
+  },
+  "dependencies": [],
+  "risks": [],
+  "rollback": {
+    "required": false,
+    "plan": null
+  },
+  "agents": {
+    "architect": "factory-architect",
+    "tester": "factory-tester",
+    "developer": "factory-developer",
+    "reviewer": "factory-reviewer",
+    "auditor": "factory-auditor"
+  }
+}

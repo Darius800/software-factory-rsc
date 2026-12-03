@@ -1,0 +1,28 @@
+{
+  "schema_version": "factory.authorization/v1",
+  "authorizer": {
+    "login": "example-owner",
+    "kind": "human"
+  },
+  "repository": "example-owner/web-portal",
+  "issue": 42,
+  "base_sha": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "spec_id": "GUI-0042",
+  "spec_digest": "sha256:537932ba9b77603a448aa14af19f9f02c321fd59c39d2f21d5b8d8bfe809da5d",
+  "project_digest": "sha256:249163cb69b2e097d57cf5cd5e0ad114268519bb1f90e7165629ba118d1e3130",
+  "policy_digest": "sha256:9e7b44104a59c01ddea2de44343ddc4ee63fcb850a6aaf617483d1ab9e06d08e",
+  "nonce": "fixture-nonce-not-for-real-use-0001",
+  "issued_at": "2026-11-27T10:00:00Z",
+  "expires_at": "2026-11-27T18:00:00Z",
+  "operations": [
+    "generate_tests",
+    "implement",
+    "verify",
+    "review",
+    "audit"
+  ],
+  "authority": {
+    "mechanism": "fixture",
+    "attestation": null
+  }
+}

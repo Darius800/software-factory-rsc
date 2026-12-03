@@ -1,0 +1,17 @@
+name: Verify Factory runtime
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify the pinned Factory runtime
+        uses: example-owner/software-factory/.github/actions/factory-engine@REPLACE_WITH_REVIEWED_FULL_SHA
+        with:
+          core-sha: REPLACE_WITH_REVIEWED_FULL_SHA
+          manifest-sha256: REPLACE_WITH_REVIEWED_MANIFEST_SHA256

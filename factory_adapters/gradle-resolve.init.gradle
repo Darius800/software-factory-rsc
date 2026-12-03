@@ -1,0 +1,9 @@
+// Software Factory Core init script: resolve every resolvable configuration so tests can run offline.
+allprojects {
+    tasks.register("factoryResolve") {
+        notCompatibleWithConfigurationCache("resolves configurations at execution time")
+        doLast {
+            project.configurations.findAll { it.canBeResolved }.each { it.resolve() }
+        }
+    }
+}
