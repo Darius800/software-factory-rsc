@@ -49,7 +49,8 @@ from factory_security.scan import (decide, scan, scan_reviewed_maven, scan_revie
                                    scan_reviewed_archives, merge_maven_decision)
 from factory_state.authority import BLOCK, GitHubCommentAuthority
 from factory_state.delegation import DelegationQuota, delegation_comment
-from factory_state.ledger import CORE_REPOSITORY, core_state_book, nonce_key
+from factory_state.ledger import CORE_REPOSITORY, core_state_book, nonce_key, project_state_book
+from factory_pipeline.deployment import execution_context
 from factory_state.store import GitHubAPI
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1174,7 +1175,10 @@ def _hosted_budget(core, ctx, grant):
 
 def run(core, api, stage, comment_id, registered):
     project, spec = registered.project, registered.spec
-    book = core_state_book(core, project["repository"])
+    # OPS-02: a project credential keeps state in the project; otherwise in the Core.
+    book = (project_state_book(core, project["repository"])
+            if str(getattr(core, "repository", "")).lower() == project["repository"].lower()
+            else core_state_book(core, project["repository"]))
     task_id = f"{spec['spec_id']}-{comment_id}"
     run_id, attempt = os.environ["GITHUB_RUN_ID"], int(os.environ["GITHUB_RUN_ATTEMPT"])
     ctx = pipeline.Context(project, spec, book, task_id, {}, {"id": run_id, "attempt": attempt},
@@ -1317,8 +1321,11 @@ def _candidate_security_profile(spec):
 def main():
     registered = registered_task(os.environ.get("FACTORY_PROJECT_ID", "sandbox"),
                                  os.environ.get("FACTORY_SPEC_KEY", "email-normalization"))
-    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY") != CORE_REPOSITORY
-            or os.environ.get("GITHUB_REF") not in registered.controller_refs
+    # OPS-02: the Core repository itself, or a private project calling the
+    # pinned engine reusable workflow (state then stays in that project).
+    context = execution_context(os.environ, None if os.environ.get("GITHUB_REPOSITORY") == CORE_REPOSITORY
+                                else registered.project["repository"])
+    if (os.environ.get("GITHUB_REF") not in registered.controller_refs
             or os.environ.get("GITHUB_ACTOR") != registered.owner):
         raise PipelineError("untrusted controller invocation")
     stage = os.environ["FACTORY_STAGE"]
@@ -1339,7 +1346,7 @@ def main():
             _pull_requests(api, "pulls?state=open&per_page=1")
             print("Sandbox installation scope and pull request access verified")
         else:
-            core = GitHubAPI(os.environ.pop("FACTORY_CORE_TOKEN"), CORE_REPOSITORY)
+            core = GitHubAPI(os.environ.pop("FACTORY_CORE_TOKEN"), context.repository)
             state = run(core, api, stage, comment_id, registered)
             print("Factory stage:", state)
             if stage == "final" and state not in {

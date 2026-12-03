@@ -83,8 +83,10 @@ def route(event, actor, ref):
 
 
 def main():
-    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY") != "example-owner/software-factory":
-        raise PipelineError("untrusted event router")
+    from factory_pipeline.deployment import execution_context
+    context = execution_context(os.environ)
+    if context.mode == "project" and os.environ.get("GITHUB_EVENT_NAME") == "push":
+        raise PipelineError("push routing is available only in the Core context")
     actor, ref = os.environ["GITHUB_ACTOR"], os.environ["GITHUB_REF"]
     if os.environ["GITHUB_EVENT_NAME"] == "issues":
         values = route(load_strict(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()), actor, ref)
@@ -106,6 +108,9 @@ def main():
             raise PipelineError("untrusted dispatch context")
     else:
         raise PipelineError("unsupported routing event")
+    if (context.mode == "project"
+            and registered_task(values[1], values[2]).project["repository"].lower() != context.repository.lower()):
+        raise PipelineError("routed project differs from the calling repository")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
         for key, value in zip(("operation", "project", "spec_key", "comment_id"), values):
             outputs.write(f"{key}={value}\n")

@@ -1,0 +1,125 @@
+# OPS-02 reusable stage. A private project repository calls this workflow,
+# pinned by full SHA, and passes the same SHA as engine_sha. The job runs in
+# the caller's private context: its logs, minutes, token and secrets. The
+# durable ledger, agent outputs and evidence stay in the caller repository
+# (factory_state.ledger.project_state_book). Nothing is written to the engine.
+name: Factory stage
+
+on:
+  workflow_call:
+    inputs:
+      engine_repository:
+        description: Engine repository (owner/name) that provides this workflow
+        type: string
+        required: true
+      engine_sha:
+        description: Full engine commit SHA; must equal the SHA in the caller's uses line
+        type: string
+        required: true
+      project:
+        type: string
+        required: true
+      spec_key:
+        type: string
+        required: true
+      wave:
+        type: string
+        default: ''
+      stage:
+        type: string
+        required: true
+      comment_id:
+        type: string
+        required: true
+      app_id:
+        description: GitHub App ID, App installed only on the calling repository
+        type: string
+        required: true
+      installation_id:
+        type: string
+        required: true
+    secrets:
+      app_key:
+        required: true
+      opencode:
+        required: false
+      claude:
+        required: false
+    outputs:
+      task_state:
+        description: Durable task state after this stage
+        value: ${{ jobs.stage.outputs.task_state }}
+      continue_waves:
+        description: Whether durable state requires another bounded wave
+        value: ${{ jobs.stage.outputs.continue_waves }}
+
+permissions: {}
+
+jobs:
+  stage:
+    name: ${{ inputs.wave != '' && format('{0}-{1}', inputs.wave, inputs.stage) || inputs.stage }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      task_state: ${{ steps.advance.outputs.task_state }}
+      continue_waves: ${{ steps.advance.outputs.continue_waves }}
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Fetch and verify the exact engine revision
+        env:
+          ENGINE: ${{ inputs.engine_repository }}
+          ENGINE_SHA: ${{ inputs.engine_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$ENGINE" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$ ]]
+          [[ "${ENGINE#*/}" != "." && "${ENGINE#*/}" != ".." ]]
+          [[ "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q engine
+          cd engine
+          git fetch -q --depth 1 "https://github.com/$ENGINE" "$ENGINE_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$ENGINE_SHA"
+          python3 -B -c 'import runpy; from pathlib import Path; v = runpy.run_path(".github/actions/factory-engine/verify.py"); assert v["payload"](Path.cwd()) == v["MANIFEST"].read_bytes()'
+      - name: Fetch the project registration
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q project
+          cd project
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD -- .factory
+          test -d .factory && test ! -L .factory
+      - name: Install pinned scanners
+        if: inputs.stage == 'security'
+        working-directory: engine
+        run: python3 -B -m factory_security.tools install "$RUNNER_TEMP/secbin"
+      - name: Install pinned Developer provider
+        if: inputs.stage == 'developer'
+        working-directory: engine/.github/claude-accreditation
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Advance durable stage
+        id: advance
+        working-directory: engine
+        env:
+          FACTORY_ENGINE_REPOSITORY: ${{ inputs.engine_repository }}
+          FACTORY_ENGINE_SHA: ${{ inputs.engine_sha }}
+          FACTORY_ENGINE_WORKFLOW: .github/workflows/factory-stage.yml
+          FACTORY_REGISTRY_DIR: ${{ github.workspace }}/project/.factory
+          FACTORY_RUNNER: ${{ inputs.wave != '' && format('{0}-{1}', inputs.wave, inputs.stage) || inputs.stage }}
+          FACTORY_PROJECT_ID: ${{ inputs.project }}
+          FACTORY_SPEC_KEY: ${{ inputs.spec_key }}
+          FACTORY_STAGE: ${{ inputs.stage }}
+          FACTORY_PILOT_COMMENT_ID: ${{ inputs.comment_id }}
+          FACTORY_CORE_TOKEN: ${{ github.token }}
+          FACTORY_APP_ID: ${{ inputs.app_id }}
+          FACTORY_APP_INSTALLATION_ID: ${{ inputs.installation_id }}
+          FACTORY_APP_PRIVATE_KEY: ${{ secrets.app_key }}
+          FACTORY_SECURITY_BIN: ${{ runner.temp }}/secbin
+          FACTORY_CLAUDE_EXE: ${{ github.workspace }}/engine/.github/claude-accreditation/node_modules/@anthropic-ai/claude-code-linux-x64/claude
+          OPENCODE_API_KEY: ${{ secrets.opencode }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.claude }}
+        run: python3 -B -m factory_pipeline.cloud

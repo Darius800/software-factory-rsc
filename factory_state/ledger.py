@@ -72,6 +72,30 @@ def core_state_book(core_api: Any, client_repository: str) -> "StateBook":
     return StateBook(GitHubRefStore(core_api, ref), client_repository)
 
 
+PROJECT_STATE_REF = "refs/heads/factory-state/ledger"
+
+
+def project_state_book(project_api: Any, project_repository: str) -> "StateBook":
+    """OPS-02: keep a private project's state in a ref of that project (caller context).
+
+    The credential must belong to the project itself. Private changesets,
+    agent outputs and evidence then never leave the project repository.
+    """
+    project = project_repository.lower()
+    if not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", project):
+        raise StateError("invalid project repository")
+    if project_api.repository.lower() != project or project == CORE_REPOSITORY.lower():
+        raise StateError("project state requires the project's own credential")
+    return StateBook(GitHubRefStore(project_api, PROJECT_STATE_REF), project_repository)
+
+
+def state_book(api: Any, client_repository: str) -> "StateBook":
+    """Choose the state location from the credential: the project itself or the Core."""
+    if api.repository.lower() == client_repository.lower():
+        return project_state_book(api, client_repository)
+    return core_state_book(api, client_repository)
+
+
 class _StageBuffer:
     def __init__(self, snapshot: Snapshot):
         self.base = snapshot

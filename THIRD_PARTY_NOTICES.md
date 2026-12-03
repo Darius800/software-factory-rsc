@@ -38,6 +38,7 @@ third-party packages. They contain metadata only, not package code.
 | pytest and its wheels (`iniconfig`, `packaging`, `pluggy`, `pygments`) | see `requirements.txt` | MIT, Apache-2.0/BSD-2-Clause, MIT, BSD-2-Clause | `factory_exec.dependencies` |
 | Jest | 30.5.2 | MIT | `factory_exec.node_runtime` |
 | Vitest | 5.1.2 | MIT | `factory_exec.node_runtime` |
+| Claude Code CLI (`@anthropic-ai/claude-code`) | 2.1.332 | Anthropic commercial terms (not open source) | Developer stage (`.github/claude-accreditation`, installed with `npm ci` in the caller's job) |
 
 The transitive npm packages are listed in the corresponding lockfiles,
 together with their licence metadata as published on the npm registry.
