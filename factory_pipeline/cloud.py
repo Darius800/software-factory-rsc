@@ -106,19 +106,13 @@ ISOLATED_UNITTEST_WORKER = Path(__file__).resolve().parents[1] / "factory_exec" 
 ORACLE_WORKER = Path(__file__).resolve().parents[1] / "factory_exec" / "oracle_worker.py"
 
 
-def isolated_modules(paths):
-    """Dotted module names of the Developer-changed Python source files."""
+def isolated_sources(paths):
+    """Developer-changed Python source files. The harness isolates by resolved
+    source file, whatever module name or search path a test imports it with."""
     from factory_pipeline.changeset import is_test_path
-    names = set()
-    for path in paths:
-        if not path.endswith(".py") or is_test_path(path):
-            continue
-        parts = path[:-3].split("/")
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        if parts:
-            names.add(".".join(parts))
-    return sorted(names)
+    return sorted({path for path in paths if path.endswith(".py") and not is_test_path(path)})
+
+
 UNITTEST_FRAME = b"\x1eFACTORY-ORACLE/2 result "
 UNITTEST_COUNTS = ("tests", "failures", "errors", "skipped", "expected_failures", "unexpected_successes")
 
@@ -358,7 +352,7 @@ class PilotExecutor:
                 harness = box.load_trusted(ISOLATED_UNITTEST_WORKER.name, ISOLATED_UNITTEST_WORKER.read_bytes())
                 oracle_worker = box.load_trusted(ORACLE_WORKER.name, ORACLE_WORKER.read_bytes())
                 argv = ["/usr/bin/python3", "-I", str(harness), str(oracle_worker),
-                        json.dumps(isolated_modules(candidate_paths))]
+                        json.dumps(isolated_sources(candidate_paths))]
                 if sys.platform.startswith("linux"):
                     argv.append("--require-ptrace-scope")
                 execution = box.run(argv, timeout=300, stdin=(nonce + "\n").encode("ascii"))

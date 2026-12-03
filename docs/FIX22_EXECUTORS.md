@@ -180,9 +180,14 @@ When GREEN runs the regression, `PilotExecutor.regression` receives the
 Developer's changed paths and runs `factory_exec/isolated_unittest_worker.py`.
 
 **Separation.** The harness process runs unittest, the base code and the
-Tester's tests. It never imports a Developer-changed module: each such module
-is a proxy in `sys.modules`. Each call to a proxied function runs in a fresh
-child process through the oracle worker. Only data comes back:
+Tester's tests. It never executes a Developer-changed source file.
+
+Isolation is decided by **resolved source file**, not by module name. One
+finder replaces the standard `PathFinder`. Whatever name or search-path entry
+a test uses, a module whose source is a changed file becomes a proxy, while
+unchanged parent packages still run their real `__init__.py`. Each call to a
+proxied function runs in a fresh child process through the oracle worker.
+Only data comes back:
 
 - a return value;
 - an exception lineage, validated against the real built-in classes and
@@ -198,12 +203,17 @@ child process through the oracle worker. Only data comes back:
   child writes through `/proc/<harness>/fd` before killing the harness is
   inconclusive.
 - **Snapshot.** Every work-tree file is snapshotted before the first child
-  runs. Imports of work-tree modules and reads of work-tree files are served
-  from the snapshot, so a child cannot rewrite a test helper or fixture
-  afterwards.
-- **No shadowing.** The work tree comes after the standard library on
-  `sys.path`. Candidate modules named like standard library or already-loaded
-  modules are refused.
+  runs. Work-tree imports are resolved only against the snapshot, never the
+  live disk. Reads of snapshotted files are served from it. A child therefore
+  cannot rewrite a test helper or fixture, and cannot add a source file, a
+  `.pyc` or an extension module that the verifier would load.
+- **Source reads.** `open`, `io.open` and `io.open_code` refuse to read a
+  candidate source, or a Python source created during the run. This blocks
+  `spec_from_file_location`, `SourceFileLoader`, `runpy.run_path` and
+  `exec(open(...))` inside the verifier.
+- **No shadowing.** The work tree is appended after the standard library on
+  `sys.path`. A changed file that shadows a standard-library module is
+  proxied, never executed.
 - **Unsupported use is never PASS.** Using a proxied attribute other than as
   a call (truth value, constant, class) raises an isolation error. A
   multi-family exception fails.

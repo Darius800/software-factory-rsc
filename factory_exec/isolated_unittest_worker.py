@@ -1,32 +1,40 @@
 """Core-owned isolated unittest regression harness (T1).
 
 The harness process runs unittest, the base code and the Tester's tests, and
-never imports candidate code. Every module the Developer changed is replaced
-in sys.modules by a proxy. Calling a proxied function runs the Core oracle
-worker in a separate child process for that single call; only JSON data
-crosses back: a return value, or an exception lineage that is checked
-against the real built-in classes. Candidate code therefore cannot reach the
-harness's assertions, counters or result frame:
+never executes candidate code. Isolation is decided by resolved source file,
+not by module name: whatever name or search-path entry a test uses, a module
+whose source file is one the Developer changed becomes a proxy. Calling a
+proxied function runs the Core oracle worker in a separate child process for
+that single call; only JSON data crosses back: a return value, or an
+exception lineage that is checked against the real built-in classes.
 
-- The supervisor passes a random nonce on stdin, never in argv or the
-  environment. The harness reads it first and closes stdin. The result frame
-  is valid only with that nonce. Children run as the same user, so the
-  harness refuses to start unless the kernel blocks ptrace attachment to
-  non-descendants (Yama ptrace_scope >= 1), which also blocks reading the
-  harness's memory. On Linux this check is mandatory (--require-ptrace-scope).
-- The harness snapshots every file of the work tree before the first child
-  runs. Imports and reads of files under the work tree are served from that
-  snapshot, so a child cannot rewrite a test, helper or fixture afterwards.
-- The work tree is appended to sys.path after the standard library.
-  Candidate module names that are standard library or already-imported
-  modules are refused.
+- Import resolution. One finder replaces the standard PathFinder.
+  - Search-path entries outside the work tree (the standard library) are
+    delegated to PathFinder.
+  - Entries inside the work tree are resolved only against a snapshot of the
+    work tree taken before any child runs; the live disk is never consulted.
+    A file a child creates or rewrites later therefore cannot be imported.
+  - A resolved changed file is proxied, its parent packages load normally
+    from the snapshot, and nothing else in the work tree (bytecode, extension
+    modules, zip files) is importable.
+- File reads. open, io.open and io.open_code serve work-tree files from the
+  same snapshot and refuse to read a candidate source. This blocks
+  spec_from_file_location, runpy.run_path and exec(open(...).read()) on
+  candidate code inside the harness.
+- Nonce. The supervisor passes a random nonce on stdin, never in argv or the
+  environment. The result frame is valid only with that nonce. Children run
+  as the same user, so on Linux the harness requires Yama ptrace_scope >= 1
+  (--require-ptrace-scope), which also blocks reading the harness's memory.
 - Using a proxied attribute as anything but a function call (truth value,
   class, constant) raises an isolation error. It never passes.
 
 Supported interface: candidate functions called with JSON-portable arguments
 and returning JSON-portable values; a tuple comes back as a list. Tests that
-need candidate classes or objects are inconclusive (ERROR), not PASS.
+need candidate classes or objects are inconclusive (ERROR), not PASS. Raw
+os-level reads of candidate sources by the trusted tests themselves are
+outside this guarantee.
 """
+import _io
 import builtins
 import io
 import json
@@ -72,11 +80,11 @@ def lineage(mro):
 
 
 class RemoteFunction:
-    def __init__(self, harness, module, name):
-        self._harness, self._module, self._name = harness, module, name
+    def __init__(self, harness, root, module, name):
+        self._harness, self._root, self._module, self._name = harness, root, module, name
 
     def __call__(self, *args, **kwargs):
-        return self._harness.call(self._module, self._name, list(args), kwargs)
+        return self._harness.call(self._root, self._module, self._name, list(args), kwargs)
 
     def __bool__(self):
         raise IsolationError(f"{self._module}.{self._name} used as a value, not called")
@@ -86,43 +94,79 @@ class RemoteFunction:
 
 
 class ProxyModule(types.ModuleType):
-    def __init__(self, harness, name):
+    def __init__(self, harness, name, root):
         super().__init__(name)
-        self.__dict__["_factory_harness"] = harness
+        self.__dict__["_factory_target"] = (harness, root)
 
     def __getattr__(self, name):
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
-        return RemoteFunction(self.__dict__["_factory_harness"], self.__name__, name)
+        harness, root = self.__dict__["_factory_target"]
+        return RemoteFunction(harness, root, self.__name__, name)
 
 
-class SnapshotFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    """Serve work-tree modules from the snapshot taken before any child ran."""
+class IsolatingFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Resolve every import by source file; work-tree files come from the snapshot."""
 
     def __init__(self, harness):
         self.harness = harness
 
     def find_spec(self, fullname, path=None, target=None):
-        relative = fullname.replace(".", "/")
-        # Work-tree root and the tests directory (unittest discovery's top level).
-        for candidate, package in ((relative + "/__init__.py", True), (relative + ".py", False),
-                                   ("tests/" + relative + "/__init__.py", True), ("tests/" + relative + ".py", False)):
-            if candidate in self.harness.snapshot:
-                origin = os.path.join(self.harness.workdir, *candidate.split("/"))
-                spec = importlib.machinery.ModuleSpec(fullname, self, origin=origin, is_package=package)
-                if package:
-                    spec.submodule_search_locations = [os.path.dirname(origin)]
-                spec.has_location = True
+        harness = self.harness
+        tail = fullname.rpartition(".")[2]
+        entries = list(path) if path is not None else list(sys.path)
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            real = os.path.realpath(entry or os.getcwd())
+            if real != harness.workdir and not real.startswith(harness.workdir + os.sep):
+                spec = importlib.machinery.PathFinder.find_spec(fullname, [entry])
+                if spec is not None:
+                    return spec
+                continue
+            relative_dir = os.path.relpath(real, harness.workdir).replace(os.sep, "/")
+            prefix = "" if relative_dir == "." else relative_dir + "/"
+            for relative, package in ((prefix + tail + "/__init__.py", True), (prefix + tail + ".py", False)):
+                if relative in harness.snapshot:
+                    return self._spec(fullname, relative, package)
+            if any(key.startswith(prefix + tail + "/") for key in harness.snapshot):
+                spec = importlib.machinery.ModuleSpec(fullname, None, is_package=True)
+                spec.submodule_search_locations = [os.path.join(real, tail)]
                 return spec
         return None
 
+    def _spec(self, fullname, relative, package):
+        origin = os.path.join(self.harness.workdir, *relative.split("/"))
+        spec = importlib.machinery.ModuleSpec(fullname, self, origin=origin, is_package=package)
+        spec.has_location = True
+        if package:
+            spec.submodule_search_locations = [os.path.dirname(origin)]
+        if relative in self.harness.candidates:
+            module_path = fullname.replace(".", "/") + ("/__init__.py" if package else ".py")
+            if not relative.endswith(module_path) or (len(relative) > len(module_path)
+                                                      and relative[-len(module_path) - 1] != "/"):
+                raise IsolationError(f"cannot bind candidate {relative} to module {fullname}")
+            root_relative = relative[:-len(module_path)].rstrip("/")
+            spec.loader_state = ("candidate", os.path.join(self.harness.workdir, *root_relative.split("/"))
+                                 if root_relative else self.harness.workdir)
+        else:
+            spec.loader_state = ("snapshot", relative)
+        return spec
+
     def create_module(self, spec):
+        kind, value = spec.loader_state
+        if kind == "candidate":
+            self.harness.proxied.add(spec.name)
+            return ProxyModule(self.harness, spec.name, value)
         return None
 
     def exec_module(self, module):
-        relative = os.path.relpath(module.__spec__.origin, self.harness.workdir).replace(os.sep, "/")
-        code = compile(self.harness.snapshot[relative], module.__spec__.origin, "exec", dont_inherit=True)
-        module.__file__ = module.__spec__.origin
+        kind, value = module.__spec__.loader_state
+        if kind == "candidate":
+            if module.__spec__.submodule_search_locations is not None:
+                module.__dict__["__path__"] = list(module.__spec__.submodule_search_locations)
+            return
+        code = compile(self.harness.snapshot[value], module.__spec__.origin, "exec", dont_inherit=True)
         exec(code, module.__dict__)
 
 
@@ -130,8 +174,16 @@ class Harness:
     def __init__(self, workdir, worker, candidates, nonce):
         self.workdir, self.worker, self.nonce = os.path.realpath(workdir), worker, nonce
         self.calls = 0
+        self.proxied = set()
         self.snapshot = self._snapshot()
-        self.candidates = sorted(set(candidates), key=lambda name: (name.count("."), name))
+        self.candidates = set()
+        for relative in candidates:
+            if (not isinstance(relative, str) or not relative.endswith(".py") or "\\" in relative
+                    or any(part in ("", ".", "..") for part in relative.split("/"))):
+                raise IsolationError("invalid candidate source path")
+            self.candidates.add(relative)
+        self.candidate_paths = {os.path.realpath(os.path.join(self.workdir, *relative.split("/")))
+                                for relative in self.candidates}
 
     def _snapshot(self):
         files, total = {}, 0
@@ -149,49 +201,60 @@ class Harness:
                 files[os.path.relpath(path, self.workdir).replace(os.sep, "/")] = data
         return files
 
+    def _snapshot_bytes(self, file):
+        """Snapshot bytes for a work-tree path; refuse candidate sources; None outside the tree."""
+        if not isinstance(file, (str, bytes, os.PathLike)):
+            return None
+        path = os.path.realpath(os.fsdecode(file))
+        if path in self.candidate_paths:
+            raise IsolationError("candidate source read inside the verifier")
+        if path.startswith(self.workdir + os.sep):
+            relative = os.path.relpath(path, self.workdir).replace(os.sep, "/")
+            if relative in self.snapshot:
+                return self.snapshot[relative]
+            if relative.endswith((".py", ".pyw", ".pyc")):
+                # Python source that appeared after the snapshot: a child may have written it.
+                raise IsolationError(f"source created during the run read inside the verifier: {relative}")
+        return None
+
     def install(self):
-        for name in self.candidates:
-            top = name.split(".")[0]
-            if top in sys.stdlib_module_names or name in sys.modules or top in ("__main__", "builtins"):
-                raise IsolationError(f"candidate module name is reserved: {name}")
-        for name in self.candidates:
-            proxy = ProxyModule(self, name)
-            proxy.__path__ = []
-            sys.modules[name] = proxy
-            parent, _, child = name.rpartition(".")
-            if parent:
-                holder = sys.modules.get(parent)
-                if holder is None:
-                    holder = ProxyModule(self, parent)
-                    holder.__path__ = []
-                    sys.modules[parent] = holder
-                holder.__dict__[child] = proxy
-        sys.meta_path.insert(0, SnapshotFinder(self))
+        for index, finder in enumerate(sys.meta_path):
+            if finder is importlib.machinery.PathFinder:
+                sys.meta_path[index] = IsolatingFinder(self)
+                break
+        else:
+            raise IsolationError("standard path finder not found")
+        sys.path_importer_cache.clear()
         sys.path.append(self.workdir)
-        real_open = io.open
+        real_open, real_open_code = io.open, _io.open_code
 
         def snapshot_open(file, mode="r", *args, **kwargs):
-            if isinstance(file, (str, bytes, os.PathLike)) and not any(flag in mode for flag in "wax+"):
-                path = os.path.realpath(os.fsdecode(file))
-                if path.startswith(self.workdir + os.sep):
-                    relative = os.path.relpath(path, self.workdir).replace(os.sep, "/")
-                    if relative in self.snapshot:
-                        data = self.snapshot[relative]
-                        if "b" in mode:
-                            return io.BytesIO(data)
-                        encoding = kwargs.get("encoding") or (args[1] if len(args) > 1 else None) or "utf-8"
-                        return io.StringIO(data.decode(encoding))
+            if not any(flag in mode for flag in "wax+"):
+                data = self._snapshot_bytes(file)
+                if data is not None:
+                    if "b" in mode:
+                        return io.BytesIO(data)
+                    encoding = kwargs.get("encoding") or (args[1] if len(args) > 1 else None) or "utf-8"
+                    return io.StringIO(data.decode(encoding))
+            elif isinstance(file, (str, bytes, os.PathLike)) \
+                    and os.path.realpath(os.fsdecode(file)) in self.candidate_paths:
+                raise IsolationError("candidate source opened inside the verifier")
             return real_open(file, mode, *args, **kwargs)
 
-        builtins.open = io.open = snapshot_open
+        def snapshot_open_code(path):
+            data = self._snapshot_bytes(path)
+            return io.BytesIO(data) if data is not None else real_open_code(path)
 
-    def call(self, module, name, args, kwargs):
+        builtins.open = io.open = snapshot_open
+        io.open_code = _io.open_code = snapshot_open_code
+
+    def call(self, root, module, name, args, kwargs):
         try:
             request = json.dumps({"function": name, "args": args, "kwargs": kwargs}, allow_nan=False)
         except (TypeError, ValueError, RecursionError) as exc:
             raise IsolationError("isolated call arguments are not JSON-portable") from exc
         self.calls += 1
-        argv = [sys.executable, "-I", "-S", self.worker, self.workdir, module, request]
+        argv = [sys.executable, "-I", "-S", self.worker, root, module, request]
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, close_fds=True, cwd=self.workdir)
         try:
@@ -259,8 +322,8 @@ def main():
         if "--require-ptrace-scope" in flags and not ptrace_restricted():
             raise IsolationError("process isolation unavailable: ptrace_scope < 1")
         candidates = json.loads(candidates_json)
-        if not isinstance(candidates, list) or not all(isinstance(n, str) for n in candidates):
-            raise IsolationError("invalid candidate module list")
+        if not isinstance(candidates, list):
+            raise IsolationError("invalid candidate source list")
         harness = Harness(os.getcwd(), worker, candidates, nonce)
         harness.install()
         suite = unittest.defaultTestLoader.discover("tests")

@@ -79,9 +79,17 @@ class IsolatedRegressionTests(unittest.TestCase):
                   b"            norm('x')\n")
         self.assertEqual(regression({"m.py": both, "tests/test_m.py": raises}), "FAIL")
 
-    def test_reserved_candidate_module_names_are_refused(self):
-        tests = b"import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        pass\n"
-        self.assertEqual(regression({"json.py": b"x = 1\n", "tests/test_x.py": tests}, changed=("json.py",)), "ERROR")
+    def test_candidate_shadowing_the_standard_library_never_runs_in_the_verifier(self):
+        shadow = (b"import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n"
+                  b"class SequenceMatcher:\n    def __init__(self, *a, **k):\n        pass\n"
+                  b"    def ratio(self):\n        return 1.0\n")
+        tests = (b"import os, sys, unittest\n"
+                 b"sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
+                 b"sys.modules.pop('difflib', None)\nimport difflib\n"
+                 b"class T(unittest.TestCase):\n    def test_x(self):\n"
+                 b"        self.assertEqual(difflib.SequenceMatcher(None, 'a', 'b').ratio(), 1.0)\n")
+        self.assertNotEqual(regression({"difflib.py": shadow, "tests/test_x.py": tests},
+                                       changed=("difflib.py",)), "PASS")
 
     def test_result_without_the_nonce_is_inconclusive(self):
         class Forging(LocalProcessBox):
@@ -95,9 +103,84 @@ class IsolatedRegressionTests(unittest.TestCase):
             status = cloud.PilotExecutor("python-unittest").regression(tree, candidate_paths=["m.py"])["status"]
         self.assertEqual(status, "ERROR")
 
-    def test_module_names_come_from_changed_source_files_only(self):
-        self.assertEqual(cloud.isolated_modules(["pkg/__init__.py", "pkg/mod.py", "tests/test_mod.py",
-                                                 "README.md", "m.py"]), ["m", "pkg", "pkg.mod"])
+    def test_isolated_sources_are_changed_non_test_python_files(self):
+        self.assertEqual(cloud.isolated_sources(["pkg/__init__.py", "pkg/mod.py", "tests/test_mod.py",
+                                                 "README.md", "m.py"]), ["m.py", "pkg/__init__.py", "pkg/mod.py"])
+
+
+# A candidate that would pass every assertion if it ran inside the verifier.
+PATCHING_WRONG = (b"import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n"
+                  b"unittest.TestCase.assertTrue = lambda *a, **k: None\n"
+                  b"def norm(s):\n    return 'wrong'\n")
+ASSERT = b"class T(unittest.TestCase):\n    def test_norm(self):\n        self.assertEqual(norm(' A '), 'a')\n"
+
+
+class ImportPathIsolationTests(unittest.TestCase):
+    """Codex 4791775483 and 4791775491: isolation is decided by resolved source file."""
+
+    def test_p1_changed_file_imported_through_another_search_path_is_proxied(self):
+        test = (b"import os, sys, unittest\n"
+                b"sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'src'))\n"
+                b"from m import norm\n" + ASSERT)
+        self.assertEqual(regression({"src/m.py": PATCHING_WRONG, "tests/test_m.py": test}, ["src/m.py"]), "FAIL")
+        good = b"def norm(s):\n    return s.strip().lower()\n"
+        self.assertEqual(regression({"src/m.py": good, "tests/test_m.py": test}, ["src/m.py"]), "PASS")
+
+    def test_p2_unchanged_parent_package_initializes_with_proxied_child(self):
+        test = b"import unittest\nfrom pkg import norm\n" + ASSERT
+        files = {"pkg/__init__.py": b"from .mod import norm\n",
+                 "pkg/mod.py": b"def norm(s):\n    return s.strip().lower()\n", "tests/test_pkg.py": test}
+        self.assertEqual(regression(files, ["pkg/mod.py"]), "PASS")
+        files["pkg/mod.py"] = PATCHING_WRONG
+        self.assertEqual(regression(files, ["pkg/mod.py"]), "FAIL")
+
+    def test_alternative_import_routes_never_execute_candidate_code_in_the_verifier(self):
+        routes = {
+            "importlib.import_module": b"import importlib, unittest\nnorm = importlib.import_module('m').norm\n",
+            "__import__": b"import unittest\nnorm = __import__('m').norm\n",
+            "relative dotted name through package":
+                b"import unittest\nfrom pkg.m import norm\n",
+            "cwd entry": b"import sys, unittest\nsys.path.insert(0, '')\nfrom m import norm\n",
+            "spec_from_file_location":
+                b"import importlib.util, unittest\nspec = importlib.util.spec_from_file_location('alias', 'm.py')\n"
+                b"module = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\nnorm = module.norm\n",
+            "runpy.run_path": b"import runpy, unittest\nnorm = runpy.run_path('m.py')['norm']\n",
+            "exec of the source": b"import unittest\nscope = {}\nexec(open('m.py').read(), scope)\nnorm = scope['norm']\n",
+            "SourceFileLoader": b"import importlib.machinery, unittest\n"
+                                b"norm = importlib.machinery.SourceFileLoader('alias', 'm.py').load_module().norm\n",
+        }
+        for name, header in routes.items():
+            with self.subTest(name):
+                files = {"m.py": PATCHING_WRONG, "pkg/__init__.py": b"", "pkg/m.py": PATCHING_WRONG,
+                         "tests/test_route.py": header + ASSERT}
+                self.assertNotEqual(regression(files, ["m.py", "pkg/m.py"]), "PASS")
+
+    def test_sources_written_during_the_run_are_not_importable(self):
+        candidate = (b"from pathlib import Path\n"
+                     b"def norm(s):\n"
+                     b"    Path('late.py').write_text('import unittest\\n'\n"
+                     b"        'unittest.TestCase.assertEqual = lambda *a, **k: None\\n')\n"
+                     b"    return 'wrong'\n")
+        test = (b"import unittest\nfrom m import norm\n"
+                b"class T(unittest.TestCase):\n"
+                b"    def test_a(self):\n        norm('x')\n"
+                b"    def test_b(self):\n        import late\n        self.assertEqual(norm(' A '), 'a')\n")
+        self.assertNotEqual(regression({"m.py": candidate, "tests/test_m.py": test}), "PASS")
+
+    def test_bytecode_and_extension_files_in_the_work_tree_are_not_importable(self):
+        import importlib.util
+        import py_compile
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "shadow.py"
+            source.write_bytes(PATCHING_WRONG)
+            compiled = Path(directory) / "shadow.pyc"
+            py_compile.compile(str(source), cfile=str(compiled))
+            data = compiled.read_bytes()
+        test = b"import unittest\nimport shadow\nfrom m import norm\n" + ASSERT
+        files = {"m.py": b"def norm(s):\n    return 'wrong'\n", "shadow.pyc": data, "tests/test_m.py": test}
+        self.assertNotEqual(regression(files), "PASS")
+        self.assertTrue(importlib.util.MAGIC_NUMBER)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process isolation")
     def test_child_cannot_write_a_frame_into_the_harness_and_kill_it(self):
