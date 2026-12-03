@@ -102,6 +102,23 @@ def _materialize(tree, root):
 
 
 UNITTEST_WORKER = Path(__file__).resolve().parents[1] / "factory_exec" / "unittest_worker.py"
+ISOLATED_UNITTEST_WORKER = Path(__file__).resolve().parents[1] / "factory_exec" / "isolated_unittest_worker.py"
+ORACLE_WORKER = Path(__file__).resolve().parents[1] / "factory_exec" / "oracle_worker.py"
+
+
+def isolated_modules(paths):
+    """Dotted module names of the Developer-changed Python source files."""
+    from factory_pipeline.changeset import is_test_path
+    names = set()
+    for path in paths:
+        if not path.endswith(".py") or is_test_path(path):
+            continue
+        parts = path[:-3].split("/")
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if parts:
+            names.add(".".join(parts))
+    return sorted(names)
 UNITTEST_FRAME = b"\x1eFACTORY-ORACLE/2 result "
 UNITTEST_COUNTS = ("tests", "failures", "errors", "skipped", "expected_failures", "unexpected_successes")
 
@@ -289,7 +306,7 @@ class PilotExecutor:
         finally:
             box.destroy()
 
-    def regression(self, tree):
+    def regression(self, tree, candidate_paths=None):
         if self.native_packages is not None:
             return self.package_regression(tree)
         if self.java_native is not None:
@@ -331,8 +348,23 @@ class PilotExecutor:
                                               {"python": "/usr/bin/python3"}, pytest_wheels=wheels)
             # FIX-22 (D12): the verdict comes from the Core runner's result
             # frame, never from candidate-controlled stderr text.
-            worker = box.load_trusted(UNITTEST_WORKER.name, UNITTEST_WORKER.read_bytes())
-            execution = box.run(["/usr/bin/python3", "-I", str(worker)], timeout=120)
+            nonce = None
+            if candidate_paths is not None:
+                # T1: candidate code never runs in the harness process (see
+                # factory_exec/isolated_unittest_worker.py). The nonce reaches
+                # the harness only on stdin, never in argv or the environment.
+                import secrets
+                nonce = secrets.token_hex(32)
+                harness = box.load_trusted(ISOLATED_UNITTEST_WORKER.name, ISOLATED_UNITTEST_WORKER.read_bytes())
+                oracle_worker = box.load_trusted(ORACLE_WORKER.name, ORACLE_WORKER.read_bytes())
+                argv = ["/usr/bin/python3", "-I", str(harness), str(oracle_worker),
+                        json.dumps(isolated_modules(candidate_paths))]
+                if sys.platform.startswith("linux"):
+                    argv.append("--require-ptrace-scope")
+                execution = box.run(argv, timeout=300, stdin=(nonce + "\n").encode("ascii"))
+            else:
+                worker = box.load_trusted(UNITTEST_WORKER.name, UNITTEST_WORKER.read_bytes())
+                execution = box.run(["/usr/bin/python3", "-I", str(worker)], timeout=120)
         finally:
             box.destroy()
         frames = [line[len(UNITTEST_FRAME):] for line in execution.stdout.replace(b"\r", b"").split(b"\n")
@@ -341,6 +373,10 @@ class PilotExecutor:
             counts = json.loads(frames[0]) if len(frames) == 1 else None
         except ValueError:
             counts = None
+        if nonce is not None:
+            # Only the harness knows the nonce; anything else is inconclusive.
+            counts = (counts.get("counts") if isinstance(counts, dict) and counts.get("nonce") == nonce
+                      and counts.get("isolated") is True and "error" not in counts else None)
         status = unittest_status(counts, declared_unittest_methods(tree))
         if status == "ERROR":
             return {"status": "ERROR", "reason": "unittest did not produce a conclusive result"}

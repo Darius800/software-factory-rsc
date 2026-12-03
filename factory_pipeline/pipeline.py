@@ -269,6 +269,15 @@ def candidate_tree(ctx: Context, task: Task) -> dict[str, bytes]:
     return cs.apply(tree, _artifact(ctx, f"candidate_{task.candidate_sha}.json")["changeset"])
 
 
+def _regression(executor, tree, changed_paths):
+    """Run the regression with the Developer's changed paths when the executor can
+    isolate candidate code from the verifier (T1); otherwise the plain regression."""
+    import inspect
+    if "candidate_paths" in inspect.signature(executor.regression).parameters:
+        return executor.regression(tree, candidate_paths=list(changed_paths))
+    return executor.regression(tree)
+
+
 def green(ctx: Context, executor: Executor) -> Task:
     before = _load(ctx)
     validate_capabilities(ctx.project, ctx.spec)
@@ -282,7 +291,7 @@ def green(ctx: Context, executor: Executor) -> Task:
     oracle = _artifact(ctx, "oracle_tests.json")
     results = _acceptance(executor, tree, oracle, "green")
     status, detail = classify(results, "green", missing_is_red=False)
-    reg = executor.regression(tree)
+    reg = _regression(executor, tree, cs.changed_paths(change))
     payload = {"status": status, "detail": detail, "cases": [asdict(r) for r in results]}
     if status == "ERROR" or reg["status"] not in ("PASS", "FAIL"):
         raise PipelineError("NOT_READY: green or regression inconclusive", [detail, reg.get("reason", "")])

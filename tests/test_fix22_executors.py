@@ -56,7 +56,8 @@ class LocalProcessBox:
 
     def run(self, argv, cwd=".", network=False, timeout=600, stdin=None):
         argv = [sys.executable if arg == "/usr/bin/python3" else arg for arg in argv]
-        return subprocess.run(argv, cwd=self.work / cwd, capture_output=True, timeout=timeout)
+        return subprocess.run(argv, cwd=self.work / cwd, capture_output=True, timeout=timeout,
+                              input=stdin if stdin is not None else b"")
 
     def stop_process(self, proc):
         proc.kill()
