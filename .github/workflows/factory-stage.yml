@@ -91,7 +91,7 @@ jobs:
           cd project
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
           git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
-          git checkout -q --detach FETCH_HEAD -- .factory
+          git checkout -q FETCH_HEAD -- .factory
           test -d .factory && test ! -L .factory
       - name: Install pinned scanners
         if: inputs.stage == 'security'

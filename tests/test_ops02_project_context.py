@@ -126,6 +126,9 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertNotRegex(text, r"(?m)^\s*secrets:\s*inherit")
                 self.assertNotIn("administration", text)
                 self.assertNotIn("pull-requests: write", text)
+                # git refuses --detach together with a pathspec (Codex finding 4788776878).
+                self.assertNotRegex(text, r"checkout[^\n]*--detach[^\n]*--\s")
+                self.assertIn("git checkout -q FETCH_HEAD -- .factory", text)
 
     def test_caller_template_pins_the_engine_by_full_sha(self):
         text = (self.ROOT / "docs/templates/factory-project.yml").read_text(encoding="utf-8")
