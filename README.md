@@ -26,4 +26,4 @@ Repository identities in the code, tests and fixtures use the placeholder
 
 Run the test suite with `python -B -m unittest discover -s tests -v`.
 
-License: not yet selected.
+License: Apache-2.0 (`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`).

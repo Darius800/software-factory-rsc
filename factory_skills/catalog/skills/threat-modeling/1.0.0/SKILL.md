@@ -1,7 +1,7 @@
 ---
 name: threat-modeling
 description: Short STRIDE threat model of a change. Use for critical-profile and security-category tasks, during specification, implementation or audit.
-license: LicenseRef-Factory-Internal
+license: Apache-2.0
 ---
 
 # Threat modeling

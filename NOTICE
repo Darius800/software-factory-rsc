@@ -1,0 +1,13 @@
+Software Factory RSC
+Copyright 2026 Darius800
+
+This product includes software developed by Darius800
+(https://github.com/Darius800/software-factory-rsc).
+
+This product includes a modified derivative of the Caveman skill by Julius
+Brussee (https://github.com/JuliusBrussee/caveman), licensed under the Apache
+License, Version 2.0. Its notices are reproduced in
+factory_skills/catalog/third_party/caveman/NOTICE. "Caveman" is a trademark of
+Julius Brussee, used only to identify the upstream work.
+
+Third-party components are listed in THIRD_PARTY_NOTICES.md.

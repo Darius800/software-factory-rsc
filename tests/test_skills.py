@@ -141,12 +141,17 @@ MANDATORY_DEV = [{"roles": ["developer"], "phases": ["implementation"]}]
 # ---- catalog ---------------------------------------------------------------
 
 class CatalogTests(unittest.TestCase):
-    def test_approved_digest_is_the_reviewed_value(self):
-        # Approved explicitly by the maintainer for FACTORY-FINAL-01.
-        self.assertEqual(APPROVED_REGISTRY_DIGEST,
-                         "sha256:51365bdd7efd050236bc0ae68d6bccb4d3195cb36f4834d5872cc135cd1db7c1")
-        reg = load_trusted_registry()
-        self.assertEqual((reg.digest, reg.trust), (APPROVED_REGISTRY_DIGEST, "approved"))
+    def test_approved_digest_is_pending_maintainer_review(self):
+        # The Apache-2.0 relicensing changed the catalog. Until the maintainer
+        # approves the candidate digest, production loading must refuse.
+        self.assertIsNone(APPROVED_REGISTRY_DIGEST)
+        self.assertEqual(CANDIDATE_REGISTRY_DIGEST,
+                         "sha256:24ed7b1757a4f3c331511070290d1bcc11b6f670f5bb3cdd39d3a04bd83aebc2")
+        with self.assertRaisesRegex(SkillsError, "no human-approved skills catalog digest"):
+            load_trusted_registry()
+        with mock.patch("factory_skills.trust.APPROVED_REGISTRY_DIGEST", CANDIDATE_REGISTRY_DIGEST):
+            reg = load_trusted_registry()
+        self.assertEqual((reg.digest, reg.trust), (CANDIDATE_REGISTRY_DIGEST, "approved"))
 
     def test_without_approved_digest_production_load_refuses(self):
         with mock.patch("factory_skills.trust.APPROVED_REGISTRY_DIGEST", None),                 self.assertRaisesRegex(SkillsError, "no human-approved skills catalog digest"):
@@ -1041,8 +1046,12 @@ class CliTests(unittest.TestCase):
 
     def test_validate(self):
         r = self.cli("validate")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"REGISTRY_OK {APPROVED_REGISTRY_DIGEST} skills=8 trust=approved", r.stdout)
+        if APPROVED_REGISTRY_DIGEST is None:
+            self.assertNotEqual(r.returncode, 0)
+            self.assertNotIn("REGISTRY_OK", r.stdout)
+        else:
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"REGISTRY_OK {APPROVED_REGISTRY_DIGEST} skills=8 trust=approved", r.stdout)
         r = self.cli("--offline-candidate", "validate")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"REGISTRY_OK {CANDIDATE_REGISTRY_DIGEST} skills=8 trust=offline-candidate", r.stdout)

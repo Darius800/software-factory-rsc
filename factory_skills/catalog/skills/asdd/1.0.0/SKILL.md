@@ -1,7 +1,7 @@
 ---
 name: asdd
 description: Architect skill. Draft a Factory specification (factory.spec/v1) from an issue so a human can approve it. Use in the specification phase before any test or code exists.
-license: LicenseRef-Factory-Internal
+license: Apache-2.0
 ---
 
 # Specification drafting

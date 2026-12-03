@@ -1,7 +1,7 @@
 ---
 name: secure-coding
 description: Secure coding rules for implementation and code review. Use when writing or reviewing code in Python, TypeScript, Java or PHP.
-license: LicenseRef-Factory-Internal
+license: Apache-2.0
 ---
 
 # Secure coding

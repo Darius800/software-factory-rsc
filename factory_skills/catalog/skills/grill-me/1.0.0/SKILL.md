@@ -1,7 +1,7 @@
 ---
 name: grill-me
 description: Interview the human to remove ambiguity from a draft specification before approval. Use in the specification phase. Produces questions only; never answers or approves on the human's behalf.
-license: LicenseRef-Factory-Internal
+license: Apache-2.0
 ---
 
 # Specification interview

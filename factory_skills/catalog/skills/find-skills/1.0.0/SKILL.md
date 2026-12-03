@@ -1,7 +1,7 @@
 ---
 name: find-skills
 description: Look up skills in the local approved Factory catalog when a task might need one. Read-only. Never installs, downloads or enables anything.
-license: LicenseRef-Factory-Internal
+license: Apache-2.0
 ---
 
 # Local skill lookup

@@ -1,7 +1,7 @@
 ---
 name: security-audit
 description: Security checklist for the code reviewer (review phase) and the independent auditor (audit phase). Produces one verdict object that the pipeline wraps into review or audit evidence.
-license: LicenseRef-Factory-Internal
+license: Apache-2.0
 ---
 
 # Security audit

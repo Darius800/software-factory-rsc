@@ -20,9 +20,11 @@ from factory_skills import SkillsError
 from factory_skills.registry import Registry, load_registry
 
 CATALOG_ROOT = Path(__file__).resolve().parent / "catalog"
-# Approved explicitly by the maintainer (example-owner) for FACTORY-FINAL-01 on 2026-11-27.
-APPROVED_REGISTRY_DIGEST: str | None = "sha256:51365bdd7efd050236bc0ae68d6bccb4d3195cb36f4834d5872cc135cd1db7c1"
-CANDIDATE_REGISTRY_DIGEST = "sha256:51365bdd7efd050236bc0ae68d6bccb4d3195cb36f4834d5872cc135cd1db7c1"
+# Pending: the Apache-2.0 relicensing of the internal skills changed the
+# catalog. The maintainer must approve CANDIDATE_REGISTRY_DIGEST before
+# production use; until then load_trusted_registry() refuses (fail closed).
+APPROVED_REGISTRY_DIGEST: str | None = None
+CANDIDATE_REGISTRY_DIGEST = "sha256:24ed7b1757a4f3c331511070290d1bcc11b6f670f5bb3cdd39d3a04bd83aebc2"
 
 
 def load_trusted_registry() -> Registry:

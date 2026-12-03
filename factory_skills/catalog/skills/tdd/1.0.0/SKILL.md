@@ -1,7 +1,7 @@
 ---
 name: tdd
 description: Test-first workflow bound to acceptance criteria. Use when writing tests before code (tester) and when implementing against those tests (developer).
-license: LicenseRef-Factory-Internal
+license: Apache-2.0
 ---
 
 # Test-first
