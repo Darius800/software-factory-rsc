@@ -23,6 +23,7 @@ from factory_governance.state import GovernanceEngine, Task
 from factory_exec.oracle import classify, validate_tests
 from factory_exec import ExecError
 from factory_exec.line_coverage import validate_report
+from factory_exec.tamper import candidate_findings
 from factory_pipeline import PipelineError, StageFailure
 from factory_pipeline import changeset as cs
 from factory_pipeline.validation_contract import (validate_capabilities, validate_target, verify_target,
@@ -272,6 +273,12 @@ def green(ctx: Context, executor: Executor) -> Task:
     before = _load(ctx)
     validate_capabilities(ctx.project, ctx.spec)
     tree = candidate_tree(ctx, before)
+    # T1: evaluators share their process with candidate code. Refuse, before
+    # any execution, Developer changes that use evaluator-tampering primitives.
+    change = _artifact(ctx, f"candidate_{before.candidate_sha}.json")["changeset"]
+    tampering = candidate_findings(tree, cs.changed_paths(change))
+    if tampering:
+        raise PipelineError("NOT_READY: candidate uses evaluator-tampering primitives", tampering[:20])
     oracle = _artifact(ctx, "oracle_tests.json")
     results = _acceptance(executor, tree, oracle, "green")
     status, detail = classify(results, "green", missing_is_red=False)

@@ -44,10 +44,13 @@ Since FIX-22 the protocol is framed. The supervisor:
 - applies a per-case timeout and an aggregate time budget.
 
 Only `python-unittest` is admitted (`ACCREDITED_TOOLCHAINS`). The oracle and
-the unittest runner share their process with candidate code. They detect
-incorrect implementations, not code written to deceive the evaluating process.
-That case stays with diff review and audit (trust model T1 in
-`FIX22_EXECUTORS.md`).
+the unittest runner share their process with candidate code (trust model T1
+in `FIX22_EXECUTORS.md`). For the Python oracle, the supervisor checks every
+reported exception lineage against the real built-in classes, so a forged
+frame obtains nothing that legitimate code could not. The unittest
+regression remains a residual: a deterministic guard refuses known tampering
+primitives before GREEN, but it is not a proof. Production GO requires the
+owner to accept that residual.
 
 ## Publication and merge
 

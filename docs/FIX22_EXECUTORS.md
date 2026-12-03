@@ -145,23 +145,57 @@ evidence.
 - PHP decodes JSON objects as arrays, so `array` parameters accept them (D14).
 - TypeScript supports only erasable syntax (D13). `enum`, `namespace`, parameter properties and other transforms fail at import and give ERROR. This is a documented capability limit, not a fix.
 
-## Trust model T1 (residual, documented)
+## Trust model T1
 
-The oracle and the regression runner report from a process that also runs the
-candidate code. They detect incorrect implementations. They do not prove
-anything about an implementation written to deceive the evaluating process,
-because in-process code can always reproduce a protocol frame and exit.
+The oracle worker and the unittest runner report from a process that also runs
+candidate code. That code can write its own protocol frame and exit. The
+supervisor therefore treats every frame as candidate-controlled data and
+bounds what a forged frame can obtain.
 
-FIX-22 removes every accidental path and the naive forgeries:
+### Acceptance oracle (Python): closed by capability equivalence
 
-- logging;
-- old-protocol JSON lines;
-- fake unittest summaries on stderr;
-- local classes that reuse built-in exception names.
+A candidate can always return any value or raise any exception it likes; that
+is the behaviour under test. A forged frame must not obtain more than that.
 
-Deliberate deception remains in scope for the Reviewer, Codex review and the
-Auditor, which read the diff. A static diff scanner for protocol tampering
-primitives is not part of FIX-22.
+- `return` frames carry a value the candidate could return directly. The
+  supervisor alone holds the expected values and compares them.
+- `raises` frames are checked in the supervisor by `python_lineage_error`
+  against the real built-in exception classes of the trusted interpreter:
+  - the reported built-in names must be exactly the MRO of one real built-in class;
+  - a lineage that cannot exist (bare, reordered or duplicated names) is an infrastructure error;
+  - a lineage that joins unrelated built-in families is `fail` (`ambiguous exception lineage`), whether it is forged or a real class such as `class E(ValueError, TypeError)`. One exception can then no longer satisfy unrelated `raises` expectations.
+- `timeout`, crash and missing outcomes can only harm the candidate. Red never accepts a timeout as RED.
+
+Before this check, a forged frame claiming `TypeError`, `ValueError` and
+`KeyError` at once passed every `raises` expectation. Now it fails
+(`tests/test_t1_integrity.py`).
+
+What remains is input-specific behaviour (special-casing test inputs). That is
+a property of the implementation, not of the evidence channel. Review and
+audit handle it.
+
+### Unittest regression: residual, guarded
+
+A regression test executes candidate code by definition. No in-process runner
+can prove its own counts against code written to deceive it. Two controls limit this:
+
+- the count must reach the statically declared test methods (D12);
+- `factory_exec/tamper.py` refuses GREEN before any execution when the Developer's changed Python files use evaluator-tampering primitives:
+  - `os._exit`, `os.write`, `os.dup*`, `os.fdopen`;
+  - `sys._getframe`, `sys.stdout` replacement;
+  - `gc`, `ctypes`, `inspect` frames;
+  - dynamic imports or dynamic attribute access on sensitive modules;
+  - raw descriptor `open`;
+  - the protocol marker.
+
+This guard is a deterrent, not a proof. A forged regression PASS cannot
+change the acceptance verdict, which comes from the oracle above. It can hide
+a regression in behaviour outside the acceptance criteria. Production GO
+requires the owner to accept this residual, or a future out-of-process
+regression design.
+
+The experimental JavaScript, TypeScript, PHP and Java oracles have no
+lineage check. They are not admitted (`ACCREDITED_TOOLCHAINS`).
 
 ## Defect, solution, file and test map
 

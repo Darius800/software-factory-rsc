@@ -4,6 +4,7 @@ Each candidate process receives one public input. Its output is untrusted
 functional data. Test cases, comparisons and verdicts stay in this process.
 """
 
+import builtins
 import json
 import os
 import re
@@ -193,7 +194,53 @@ def judge(case: dict, response: dict) -> CaseResult:
     return CaseResult(case["id"], case["criterion"], "fail", f"expected {exp['raises']}")
 
 
-def _evaluate(sandbox: Any, case: dict, argv: list[str], call_timeout: float, deadline: float) -> CaseResult:
+# Built-in exception classes of the trusted supervisor interpreter (T1).
+_PYTHON_BUILTIN_EXCEPTIONS = {name: value for name, value in vars(builtins).items()
+                              if isinstance(value, type) and issubclass(value, BaseException)}
+LINEAGE_AMBIGUOUS = "ambiguous exception lineage"
+
+
+def python_lineage_error(mro: Any) -> str | None:
+    """Check a reported Python exception lineage against the real built-in classes.
+
+    The worker shares its process with candidate code, so a candidate can write
+    its own result frame (trust model T1). This check makes such a frame no
+    more powerful than legitimate behaviour: the built-in names it reports must
+    be exactly the method resolution order of one real built-in exception class.
+    A lineage that cannot exist is "impossible". A lineage that joins unrelated
+    built-in families (a class that is both ValueError and TypeError, for
+    example) is "ambiguous": it could satisfy unrelated expectations at once.
+    Names prefixed with "~" (impersonating classes) and custom names are not
+    built-in and are ignored here. Returns None, "impossible" or LINEAGE_AMBIGUOUS.
+    """
+    if not isinstance(mro, list) or not 1 <= len(mro) <= 64 or not all(isinstance(n, str) for n in mro):
+        return "impossible"
+    named = [name for name in mro if name in _PYTHON_BUILTIN_EXCEPTIONS or name == "object"]
+    classes = [_PYTHON_BUILTIN_EXCEPTIONS[name] for name in named if name != "object"]
+    if not classes or len(set(classes)) != len(classes):
+        return "impossible"
+    maximal = [c for c in classes if not any(o is not c and issubclass(o, c) for o in classes)]
+    if len(maximal) != 1:
+        return LINEAGE_AMBIGUOUS
+    if named != [c.__name__ for c in maximal[0].__mro__]:
+        return "impossible"
+    return None
+
+
+def _python_response(case: dict, response: dict) -> CaseResult | None:
+    """Supervisor-side plausibility of a Python worker response (T1)."""
+    if response.get("outcome") != "raises":
+        return None
+    problem = python_lineage_error(response.get("mro"))
+    if problem == LINEAGE_AMBIGUOUS:
+        return CaseResult(case["id"], case["criterion"], "fail", LINEAGE_AMBIGUOUS)
+    if problem:
+        return CaseResult(case["id"], case["criterion"], "error", "impossible exception lineage")
+    return None
+
+
+def _evaluate(sandbox: Any, case: dict, argv: list[str], call_timeout: float, deadline: float,
+              check=None) -> CaseResult:
     """Run one case within both its own timeout and the remaining aggregate budget."""
     failure = CaseResult(case["id"], case["criterion"], "error", "invalid or incomplete candidate response")
     remaining = deadline - time.monotonic()
@@ -209,6 +256,10 @@ def _evaluate(sandbox: Any, case: dict, argv: list[str], call_timeout: float, de
     if clipped and response == {"outcome": "timeout"}:
         # The budget, not the case's own timeout, stopped this case.
         return CaseResult(case["id"], case["criterion"], "error", BUDGET_DETAIL)
+    if check is not None:
+        refused = check(case, response)
+        if refused is not None:
+            return refused
     return judge(case, response)
 
 
@@ -226,7 +277,7 @@ def run_oracle(sandbox: Any, tests: dict, python: str = "/usr/bin/python3", call
             results.append(CaseResult(case["id"], case["criterion"], "error", "invalid or incomplete candidate response"))
             continue
         argv = [python, "-I", "-S", str(worker), str(sandbox.work), tests["module"], request]
-        results.append(_evaluate(sandbox, case, argv, call_timeout, deadline))
+        results.append(_evaluate(sandbox, case, argv, call_timeout, deadline, _python_response))
     return results
 
 
