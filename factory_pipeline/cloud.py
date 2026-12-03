@@ -1026,8 +1026,17 @@ def _accredited(core, project):
     engine = _accreditation_client(core)
     repository, branch = _accreditation_identity()
     run = _object(engine, "GET", f"actions/runs/{receipt['run']}", 200)
+    if _project_deployment() is not None:
+        # The public engine accredits by an explicit owner dispatch on main (the
+        # main branch only moves by reviewed merges). Core-context runs keep push.
+        owner = repository.split("/")[0]
+        event_ok = (run.get("event") == "workflow_dispatch"
+                    and (run.get("actor") or {}).get("login") == owner
+                    and (run.get("triggering_actor") or {}).get("login") == owner)
+    else:
+        event_ok = run.get("event") == "push"
     if (run.get("head_sha") != receipt["head_sha"]
-            or run.get("event") != "push" or run.get("run_attempt") != 1
+            or not event_ok or run.get("run_attempt") != 1
             or run.get("head_branch") != branch
             or run.get("path") != ".github/workflows/factory-provider-accreditation.yml"
             or (run.get("repository") or {}).get("full_name") != repository):

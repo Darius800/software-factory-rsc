@@ -48,11 +48,12 @@ class ProjectDeployment:
         cloud._DEPLOYMENT.reset(self.token)
 
 
-def accreditation_runs(repository, branch):
+def accreditation_runs(repository, branch, event="workflow_dispatch", actor="example-owner"):
     receipt = load_strict((ROOT / "docs/pilot/auditor-accreditation.json").read_bytes())
-    run = {"head_sha": receipt["head_sha"], "event": "push", "run_attempt": 1, "head_branch": branch,
+    run = {"head_sha": receipt["head_sha"], "event": event, "run_attempt": 1, "head_branch": branch,
            "path": ".github/workflows/factory-provider-accreditation.yml",
-           "repository": {"full_name": repository}}
+           "repository": {"full_name": repository},
+           "actor": {"login": actor}, "triggering_actor": {"login": actor}}
     job = {"run_id": receipt["run"], "head_sha": receipt["head_sha"], "name": f"opencode-go ({receipt['model']})",
            "conclusion": "success",
            "steps": [{"name": "Accredit Auditor on the four prepared cases", "conclusion": "success"}]}
@@ -80,11 +81,24 @@ class AccreditationClientTests(unittest.TestCase):
                 with ProjectDeployment(engine):
                     self.assertFalse(cloud._accredited(RecordingAPI(PROJECT, {}), project))
 
+    def test_project_context_requires_an_owner_dispatch(self):
+        project = registered_task("sandbox", "email-normalization").project
+        for event, actor in (("push", "example-owner"), ("workflow_dispatch", "someone-else"),
+                             ("pull_request", "example-owner")):
+            with self.subTest(event=event, actor=actor):
+                engine = RecordingAPI(ENGINE, accreditation_runs(ENGINE, "main", event, actor))
+                with ProjectDeployment(engine):
+                    self.assertFalse(cloud._accredited(RecordingAPI(PROJECT, {}), project))
+
     def test_core_context_is_unchanged(self):
         project = registered_task("sandbox", "email-normalization").project
-        core = RecordingAPI(cloud.CORE_REPOSITORY, accreditation_runs(cloud.CORE_REPOSITORY, "feat/factory-final-01"))
+        core = RecordingAPI(cloud.CORE_REPOSITORY,
+                            accreditation_runs(cloud.CORE_REPOSITORY, "feat/factory-final-01", "push"))
         self.assertTrue(cloud._accredited(core, project))
         self.assertEqual(len(core.calls), 2)
+        dispatched = RecordingAPI(cloud.CORE_REPOSITORY,
+                                  accreditation_runs(cloud.CORE_REPOSITORY, "feat/factory-final-01"))
+        self.assertFalse(cloud._accredited(dispatched, project))
 
 
 def project_run(**overrides):
