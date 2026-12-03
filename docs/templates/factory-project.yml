@@ -1,0 +1,97 @@
+# Caller workflow for a PRIVATE project repository (OPS-02).
+#
+# Copy to .github/workflows/factory.yml in the private project. Replace
+# REPLACE_WITH_REVIEWED_FULL_SHA everywhere with the same reviewed engine SHA.
+# Every job runs in this private repository: logs, minutes, the job token and
+# the secrets below stay here, and the durable ledger is the ref
+# refs/heads/factory-state/ledger of this repository. Register the project in
+# .factory/ (registry.json, the project contract and specifications).
+#
+# Repository settings: variables FACTORY_APP_ID and FACTORY_APP_INSTALLATION_ID
+# for a GitHub App installed only on this repository (Contents: read and
+# write, Issues: read, Pull requests: read and write); secrets
+# FACTORY_APP_PRIVATE_KEY, CLAUDE_CODE_OAUTH_TOKEN and OPENCODE_API_KEY.
+# Never use "secrets: inherit". Merging stays a human decision.
+name: Software Factory
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [run, cancel]
+      project:
+        type: string
+      spec_key:
+        type: string
+      comment_id:
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: software-factory
+  cancel-in-progress: false
+
+jobs:
+  route:
+    if: github.actor == github.repository_owner && (github.event_name == 'workflow_dispatch' || (!github.event.issue.pull_request && (github.event.label.name == 'factory:run' || github.event.label.name == 'factory:cancel')))
+    permissions:
+      contents: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-route.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      operation: ${{ inputs.operation }}
+      project: ${{ inputs.project }}
+      spec_key: ${{ inputs.spec_key }}
+      comment_id: ${{ inputs.comment_id }}
+
+  authorize:
+    needs: route
+    if: needs.route.outputs.operation == 'run'
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: authorize
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  cancel:
+    needs: route
+    if: needs.route.outputs.operation == 'cancel'
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: cancel
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  # The remaining stages follow the same pattern, each with `needs:` on the
+  # previous stage and the stage name changed:
+  #   tester (secrets: app_key, opencode), red (app_key),
+  #   developer (app_key, claude), green (app_key), security (app_key),
+  #   review (app_key, opencode), auditor (app_key, opencode), final (app_key).
+  # Set `wave: attempt-1` on developer..final. When final reports
+  # continue_waves == 'true', start the next wave (attempt-2, attempt-3) with
+  # a new dispatch; the durable ledger resumes the task and bounds the waves.

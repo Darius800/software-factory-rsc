@@ -45,13 +45,21 @@ invocation. No billable fallback is configured.
 
 ## Auditor accreditation
 
-Accreditation harnesses that call providers are deployment material and are
-not part of this repository. A deployment accredits its Auditor with
-synthetic records only, after checking quota and exact model availability
-before each inference, and records the result in
-`docs/pilot/auditor-accreditation.json`. The file shipped here is a
-placeholder that never matches a real run, so the Auditor stage stays
-NOT_READY until a deployment replaces it.
+The engine accredits its Auditor with `.github/workflows/factory-provider-accreditation.yml`:
+
+- It uses only the synthetic records of `tests/evaluate_auditor.py`.
+- It checks quota and the exact model before inference.
+- Only the repository owner can start it, by a manual dispatch on `main`.
+- It needs the repository secret `OPENCODE_API_KEY` and consumes included
+  OpenCode Go quota. Run it only with the owner's explicit authorization.
+
+After a successful run, record its run ID, job ID and head SHA in
+`docs/pilot/auditor-accreditation.json` with a reviewed pull request.
+
+In the private-project context, the controller accepts only that owner
+dispatch run of the engine repository on `main`. The file shipped here is a
+placeholder that never matches a real run, so the Auditor stage, and the
+`authorize` stage that checks it, stay NOT_READY until it is replaced.
 
 Require all four cases to pass. The Auditor must cite the records establishing
 an authorization defect, contradictory evidence and a manipulated attestation,

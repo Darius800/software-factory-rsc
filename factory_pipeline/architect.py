@@ -83,8 +83,11 @@ def main():
         project, example, issue_number = (os.environ["FACTORY_PROJECT_ID"], os.environ["FACTORY_SPEC_KEY"],
                                           os.environ["FACTORY_ISSUE_NUMBER"])
     registration = registered_task(project, example)
-    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY") != "example-owner/software-factory"
-            or os.environ.get("GITHUB_REF") not in registration.controller_refs
+    from factory_pipeline.deployment import execution_context
+    from factory_state.ledger import CORE_REPOSITORY
+    execution_context(os.environ, None if os.environ.get("GITHUB_REPOSITORY") == CORE_REPOSITORY
+                      else registration.project["repository"])
+    if (os.environ.get("GITHUB_REF") not in registration.controller_refs
             or os.environ.get("GITHUB_ACTOR") != registration.owner):
         raise PipelineError("untrusted planning invocation")
     if not re.fullmatch(r"[1-9][0-9]*", issue_number):

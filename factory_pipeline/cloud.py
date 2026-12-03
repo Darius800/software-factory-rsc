@@ -1,6 +1,7 @@
 """Run one authorized PILOT-01 stage on the trusted Core runner."""
 
 import base64
+import contextvars
 import copy
 import json
 import os
@@ -49,7 +50,8 @@ from factory_security.scan import (decide, scan, scan_reviewed_maven, scan_revie
                                    scan_reviewed_archives, merge_maven_decision)
 from factory_state.authority import BLOCK, GitHubCommentAuthority
 from factory_state.delegation import DelegationQuota, delegation_comment
-from factory_state.ledger import CORE_REPOSITORY, core_state_book, nonce_key
+from factory_state.ledger import CORE_REPOSITORY, core_state_book, nonce_key, project_state_book
+from factory_pipeline.deployment import ExecutionContext, execution_context
 from factory_state.store import GitHubAPI
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,6 +102,17 @@ def _materialize(tree, root):
 
 
 UNITTEST_WORKER = Path(__file__).resolve().parents[1] / "factory_exec" / "unittest_worker.py"
+ISOLATED_UNITTEST_WORKER = Path(__file__).resolve().parents[1] / "factory_exec" / "isolated_unittest_worker.py"
+ORACLE_WORKER = Path(__file__).resolve().parents[1] / "factory_exec" / "oracle_worker.py"
+
+
+def isolated_sources(paths):
+    """Developer-changed Python source files. The harness isolates by resolved
+    source file, whatever module name or search path a test imports it with."""
+    from factory_pipeline.changeset import is_test_path
+    return sorted({path for path in paths if path.endswith(".py") and not is_test_path(path)})
+
+
 UNITTEST_FRAME = b"\x1eFACTORY-ORACLE/2 result "
 UNITTEST_COUNTS = ("tests", "failures", "errors", "skipped", "expected_failures", "unexpected_successes")
 
@@ -287,7 +300,7 @@ class PilotExecutor:
         finally:
             box.destroy()
 
-    def regression(self, tree):
+    def regression(self, tree, candidate_paths=None):
         if self.native_packages is not None:
             return self.package_regression(tree)
         if self.java_native is not None:
@@ -329,8 +342,23 @@ class PilotExecutor:
                                               {"python": "/usr/bin/python3"}, pytest_wheels=wheels)
             # FIX-22 (D12): the verdict comes from the Core runner's result
             # frame, never from candidate-controlled stderr text.
-            worker = box.load_trusted(UNITTEST_WORKER.name, UNITTEST_WORKER.read_bytes())
-            execution = box.run(["/usr/bin/python3", "-I", str(worker)], timeout=120)
+            nonce = None
+            if candidate_paths is not None:
+                # T1: candidate code never runs in the harness process (see
+                # factory_exec/isolated_unittest_worker.py). The nonce reaches
+                # the harness only on stdin, never in argv or the environment.
+                import secrets
+                nonce = secrets.token_hex(32)
+                harness = box.load_trusted(ISOLATED_UNITTEST_WORKER.name, ISOLATED_UNITTEST_WORKER.read_bytes())
+                oracle_worker = box.load_trusted(ORACLE_WORKER.name, ORACLE_WORKER.read_bytes())
+                argv = ["/usr/bin/python3", "-I", str(harness), str(oracle_worker),
+                        json.dumps(isolated_sources(candidate_paths))]
+                if sys.platform.startswith("linux"):
+                    argv.append("--require-ptrace-scope")
+                execution = box.run(argv, timeout=300, stdin=(nonce + "\n").encode("ascii"))
+            else:
+                worker = box.load_trusted(UNITTEST_WORKER.name, UNITTEST_WORKER.read_bytes())
+                execution = box.run(["/usr/bin/python3", "-I", str(worker)], timeout=120)
         finally:
             box.destroy()
         frames = [line[len(UNITTEST_FRAME):] for line in execution.stdout.replace(b"\r", b"").split(b"\n")
@@ -339,6 +367,10 @@ class PilotExecutor:
             counts = json.loads(frames[0]) if len(frames) == 1 else None
         except ValueError:
             counts = None
+        if nonce is not None:
+            # Only the harness knows the nonce; anything else is inconclusive.
+            counts = (counts.get("counts") if isinstance(counts, dict) and counts.get("nonce") == nonce
+                      and counts.get("isolated") is True and "error" not in counts else None)
         status = unittest_status(counts, declared_unittest_methods(tree))
         if status == "ERROR":
             return {"status": "ERROR", "reason": "unittest did not produce a conclusive result"}
@@ -885,6 +917,33 @@ def _review(ctx, api, task, *, publish=True, automatic=False):
     return verdict
 
 
+# OPS-02: the deployment of the current controller process. In the project
+# context the job token belongs to the private project (state and provenance),
+# while accreditation receipts are engine runs read with a separate client.
+_DEPLOYMENT: contextvars.ContextVar = contextvars.ContextVar("factory_deployment", default=None)
+PROJECT_CALLER_WORKFLOW = ".github/workflows/factory.yml"
+ENGINE_STAGE_WORKFLOW = ".github/workflows/factory-stage.yml"
+
+
+def _project_deployment():
+    """(ExecutionContext, engine client) in the project context, else None."""
+    deployment = _DEPLOYMENT.get()
+    return deployment if deployment is not None and deployment[0].mode == "project" else None
+
+
+def _accreditation_client(core):
+    deployment = _project_deployment()
+    return deployment[1] if deployment is not None else core
+
+
+def _accreditation_identity():
+    """Repository and branch whose runs accredit providers for this deployment."""
+    deployment = _project_deployment()
+    if deployment is None:
+        return CORE_REPOSITORY, "feat/factory-final-01"
+    return deployment[0].engine_repository, "main"
+
+
 def _reviewer_mode(core, registered):
     roles = {role["role"]: role for role in registered.project["agents"]}
     reviewer = roles["reviewer"]
@@ -898,9 +957,10 @@ def _reviewer_mode(core, registered):
             or reviewer["model_family"] in {roles[role]["model_family"]
                                            for role in ("tester", "architect", "developer", "auditor")}):
         raise PipelineError("NOT_READY: registered reviewer has no approved independent accreditation")
-    run = _object(core, "GET", f"actions/runs/{proof['run']}", 200)
-    job = _object(core, "GET", f"actions/jobs/{proof['job']}", 200)
-    if ((run.get("repository") or {}).get("full_name") != CORE_REPOSITORY
+    engine = _accreditation_client(core)
+    run = _object(engine, "GET", f"actions/runs/{proof['run']}", 200)
+    job = _object(engine, "GET", f"actions/jobs/{proof['job']}", 200)
+    if ((run.get("repository") or {}).get("full_name") != _accreditation_identity()[0]
             or run.get("path") != ".github/workflows/factory-reviewer-accreditation.yml"
             or run.get("head_sha") != proof["head_sha"] or job.get("head_sha") != proof["head_sha"]
             or job.get("run_id") != proof["run"] or job.get("name") != f"reviewer ({model})"
@@ -957,14 +1017,25 @@ def _accredited(core, project):
     auditor = next(role["model"] for role in project["agents"] if role["role"] == "auditor")
     if receipt["model"] != auditor:
         return False
-    run = _object(core, "GET", f"actions/runs/{receipt['run']}", 200)
+    engine = _accreditation_client(core)
+    repository, branch = _accreditation_identity()
+    run = _object(engine, "GET", f"actions/runs/{receipt['run']}", 200)
+    if _project_deployment() is not None:
+        # The public engine accredits by an explicit owner dispatch on main (the
+        # main branch only moves by reviewed merges). Core-context runs keep push.
+        owner = repository.split("/")[0]
+        event_ok = (run.get("event") == "workflow_dispatch"
+                    and (run.get("actor") or {}).get("login") == owner
+                    and (run.get("triggering_actor") or {}).get("login") == owner)
+    else:
+        event_ok = run.get("event") == "push"
     if (run.get("head_sha") != receipt["head_sha"]
-            or run.get("event") != "push" or run.get("run_attempt") != 1
-            or run.get("head_branch") != "feat/factory-final-01"
+            or not event_ok or run.get("run_attempt") != 1
+            or run.get("head_branch") != branch
             or run.get("path") != ".github/workflows/factory-provider-accreditation.yml"
-            or (run.get("repository") or {}).get("full_name") != CORE_REPOSITORY):
+            or (run.get("repository") or {}).get("full_name") != repository):
         return False
-    job = _object(core, "GET", f"actions/jobs/{receipt['job']}", 200)
+    job = _object(engine, "GET", f"actions/jobs/{receipt['job']}", 200)
     return (job.get("run_id") == receipt["run"] and job.get("head_sha") == receipt["head_sha"]
             and job.get("name") == f"opencode-go ({auditor})" and job.get("conclusion") == "success"
             and any(step.get("name") == "Accredit Auditor on the four prepared cases"
@@ -973,6 +1044,9 @@ def _accredited(core, project):
 
 def _trusted_controller_run(source, registered, comment_id=None):
     """Apply the same registered ref and owner boundary to durable run provenance."""
+    deployment = _project_deployment()
+    if deployment is not None:
+        return _trusted_project_run(source, registered, deployment[0])
     actor = source.get("actor") or {}
     trigger = source.get("triggering_actor") or {}
     branch = source.get("head_branch")
@@ -997,6 +1071,25 @@ def _trusted_controller_run(source, registered, comment_id=None):
                 and registered_task(project, spec) == registered)
     except PipelineError:
         return False
+
+
+def _trusted_project_run(source, registered, context: ExecutionContext):
+    """OPS-02 provenance: an owner run of the private caller workflow that used
+    the engine stage workflow at exactly the pinned engine SHA."""
+    actor = source.get("actor") or {}
+    trigger = source.get("triggering_actor") or {}
+    branch = source.get("head_branch")
+    expected = f"{context.engine_repository}/{ENGINE_STAGE_WORKFLOW}@".lower()
+    referenced = [entry for entry in (source.get("referenced_workflows") or []) if isinstance(entry, dict)]
+    return (source.get("path") == PROJECT_CALLER_WORKFLOW
+            and str((source.get("repository") or {}).get("full_name", "")).lower() == context.repository.lower()
+            and registered.project["repository"].lower() == context.repository.lower()
+            and isinstance(branch, str) and f"refs/heads/{branch}" in registered.controller_refs
+            and actor.get("login") == registered.owner and actor.get("type") == "User"
+            and trigger.get("login") == registered.owner and trigger.get("type") == "User"
+            and source.get("event") in ("workflow_dispatch", "issues")
+            and any(str(entry.get("path", "")).lower().startswith(expected)
+                    and entry.get("sha") == context.engine_sha for entry in referenced))
 
 
 def _prove_evidence(core, ctx, task, registered):
@@ -1174,7 +1267,10 @@ def _hosted_budget(core, ctx, grant):
 
 def run(core, api, stage, comment_id, registered):
     project, spec = registered.project, registered.spec
-    book = core_state_book(core, project["repository"])
+    # OPS-02: a project credential keeps state in the project; otherwise in the Core.
+    book = (project_state_book(core, project["repository"])
+            if str(getattr(core, "repository", "")).lower() == project["repository"].lower()
+            else core_state_book(core, project["repository"]))
     task_id = f"{spec['spec_id']}-{comment_id}"
     run_id, attempt = os.environ["GITHUB_RUN_ID"], int(os.environ["GITHUB_RUN_ATTEMPT"])
     ctx = pipeline.Context(project, spec, book, task_id, {}, {"id": run_id, "attempt": attempt},
@@ -1317,8 +1413,11 @@ def _candidate_security_profile(spec):
 def main():
     registered = registered_task(os.environ.get("FACTORY_PROJECT_ID", "sandbox"),
                                  os.environ.get("FACTORY_SPEC_KEY", "email-normalization"))
-    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY") != CORE_REPOSITORY
-            or os.environ.get("GITHUB_REF") not in registered.controller_refs
+    # OPS-02: the Core repository itself, or a private project calling the
+    # pinned engine reusable workflow (state then stays in that project).
+    context = execution_context(os.environ, None if os.environ.get("GITHUB_REPOSITORY") == CORE_REPOSITORY
+                                else registered.project["repository"])
+    if (os.environ.get("GITHUB_REF") not in registered.controller_refs
             or os.environ.get("GITHUB_ACTOR") != registered.owner):
         raise PipelineError("untrusted controller invocation")
     stage = os.environ["FACTORY_STAGE"]
@@ -1339,7 +1438,12 @@ def main():
             _pull_requests(api, "pulls?state=open&per_page=1")
             print("Sandbox installation scope and pull request access verified")
         else:
-            core = GitHubAPI(os.environ.pop("FACTORY_CORE_TOKEN"), CORE_REPOSITORY)
+            token = os.environ.pop("FACTORY_CORE_TOKEN")
+            core = GitHubAPI(token, context.repository)
+            # Project context: engine accreditation receipts are read from the
+            # engine repository with a separate client; state stays in the project.
+            engine = GitHubAPI(token, context.engine_repository) if context.mode == "project" else core
+            _DEPLOYMENT.set((context, engine))
             state = run(core, api, stage, comment_id, registered)
             print("Factory stage:", state)
             if stage == "final" and state not in {

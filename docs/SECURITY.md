@@ -48,9 +48,11 @@ the unittest runner share their process with candidate code (trust model T1
 in `FIX22_EXECUTORS.md`). For the Python oracle, the supervisor checks every
 reported exception lineage against the real built-in classes, so a forged
 frame obtains nothing that legitimate code could not. The unittest
-regression remains a residual: a deterministic guard refuses known tampering
-primitives before GREEN, but it is not a proof. Production GO requires the
-owner to accept that residual.
+regression is verified by a harness that never runs candidate code: every
+call to a Developer-changed function runs in a separate child process, and
+the result frame must carry a stdin-only nonce. On Linux the harness also
+requires Yama ptrace_scope >= 1, and it serves work-tree imports and reads
+from a snapshot taken before any child runs.
 
 ## Why the custom Linux sandbox remains
 

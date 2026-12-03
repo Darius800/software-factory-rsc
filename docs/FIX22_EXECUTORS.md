@@ -174,25 +174,68 @@ What remains is input-specific behaviour (special-casing test inputs). That is
 a property of the implementation, not of the evidence channel. Review and
 audit handle it.
 
-### Unittest regression: residual, guarded
+### Unittest regression: verifier separated from candidate code
 
-A regression test executes candidate code by definition. No in-process runner
-can prove its own counts against code written to deceive it. Two controls limit this:
+When GREEN runs the regression, `PilotExecutor.regression` receives the
+Developer's changed paths and runs `factory_exec/isolated_unittest_worker.py`.
 
-- the count must reach the statically declared test methods (D12);
-- `factory_exec/tamper.py` refuses GREEN before any execution when the Developer's changed Python files use evaluator-tampering primitives:
-  - `os._exit`, `os.write`, `os.dup*`, `os.fdopen`;
-  - `sys._getframe`, `sys.stdout` replacement;
-  - `gc`, `ctypes`, `inspect` frames;
-  - dynamic imports or dynamic attribute access on sensitive modules;
-  - raw descriptor `open`;
-  - the protocol marker.
+**Separation.** The harness process runs unittest, the base code and the
+Tester's tests. It never executes a Developer-changed source file.
 
-This guard is a deterrent, not a proof. A forged regression PASS cannot
-change the acceptance verdict, which comes from the oracle above. It can hide
-a regression in behaviour outside the acceptance criteria. Production GO
-requires the owner to accept this residual, or a future out-of-process
-regression design.
+Isolation is decided by **resolved source file**, not by module name. One
+finder replaces the standard `PathFinder`. Whatever name or search-path entry
+a test uses, a module whose source is a changed file becomes a proxy, while
+unchanged parent packages still run their real `__init__.py`. Each call to a
+proxied function runs in a fresh child process through the oracle worker.
+Only data comes back:
+
+- a return value;
+- an exception lineage, validated against the real built-in classes and
+  re-raised in the harness as the real built-in type.
+
+**Controls inside the harness:**
+
+- **Nonce.** The supervisor sends a random nonce on stdin, never in argv or
+  the environment. The result frame counts only if it carries that nonce.
+  The child runs as the same user. The harness therefore refuses to run on
+  Linux unless Yama `ptrace_scope >= 1`, which blocks attaching to, and so
+  reading the memory of, a non-descendant. Without the nonce, a frame that a
+  child writes through `/proc/<harness>/fd` before killing the harness is
+  inconclusive.
+- **Snapshot.** Every work-tree file is snapshotted before the first child
+  runs. Work-tree imports are resolved only against the snapshot, never the
+  live disk. Reads of snapshotted files are served from it. A child therefore
+  cannot rewrite a test helper or fixture, and cannot add a source file, a
+  `.pyc` or an extension module that the verifier would load.
+- **Source reads.** `open`, `io.open` and `io.open_code` refuse to read a
+  candidate source, or a Python source created during the run. This blocks
+  `spec_from_file_location`, `SourceFileLoader`, `runpy.run_path` and
+  `exec(open(...))` inside the verifier.
+- **No shadowing.** The work tree is appended after the standard library on
+  `sys.path`. A changed file that shadows a standard-library module is
+  proxied, never executed.
+- **Unsupported use is never PASS.** Using a proxied attribute other than as
+  a call (truth value, constant, class) raises an isolation error. A
+  multi-family exception fails.
+
+**Results.**
+
+- Before: an in-process runner reported PASS for a candidate that patched
+  `unittest`, or that forged the runner frame and exited.
+- Now: FAIL or ERROR (`tests/test_t1_isolated_regression.py`).
+- The static count (D12) still applies.
+- `factory_exec/tamper.py` remains as defence in depth.
+
+**Interface limit.** Only candidate functions called with JSON-portable values
+are supported. A tuple returns as a list. Suites that need candidate classes
+or objects are inconclusive (ERROR) and stop for human review. They never
+pass by default.
+
+**Assumptions.**
+
+- The kernel enforces Yama ptrace restrictions and `/proc` permissions.
+- Tests and base code come from the base and the Tester. The Developer
+  cannot change them.
 
 The experimental JavaScript, TypeScript, PHP and Java oracles have no
 lineage check. They are not admitted (`ACCREDITED_TOOLCHAINS`).

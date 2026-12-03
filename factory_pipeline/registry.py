@@ -1,5 +1,6 @@
 """Load trusted, versioned project and specification contracts from the pinned Core runtime."""
 import copy
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,23 @@ from factory_pipeline.changeset import is_test_path
 from factory_pipeline.validation_contract import validate_capabilities, validate_target
 
 REGISTRY_DIRECTORY = Path(__file__).resolve().parent / "projects"
+
+
+def registry_directory() -> Path:
+    """The Core registry, or (OPS-02 project context) the project's own `.factory` directory.
+
+    The reusable engine workflow sets FACTORY_REGISTRY_DIR to the absolute
+    `.factory` directory of the calling private repository, so private
+    project names never enter the public engine. Every contract still passes
+    the same Core validators and the code-level ACCREDITED_TOOLCHAINS gate.
+    """
+    override = os.environ.get("FACTORY_REGISTRY_DIR")
+    if override is None:
+        return REGISTRY_DIRECTORY
+    path = Path(override)
+    if (not path.is_absolute() or path.name != ".factory" or path.is_symlink() or not path.is_dir()):
+        raise PipelineError("invalid project registry directory")
+    return path
 TOOLCHAINS = {"python-unittest": ("python", "unittest"),
               "python-pytest": ("python", "pytest"),
               "javascript-jest": ("javascript", "jest"),
@@ -68,7 +86,7 @@ class RegisteredTask:
 def _document(name: str) -> dict:
     if not isinstance(name, str) or not path_is_safe(name) or "/" in name or not name.endswith(".json"):
         raise PipelineError("invalid registered contract path")
-    value = load_strict((REGISTRY_DIRECTORY / name).read_bytes())
+    value = load_strict((registry_directory() / name).read_bytes())
     if not isinstance(value, dict):
         raise PipelineError("registered contract must be an object")
     return value
@@ -284,7 +302,7 @@ def prepare_registration(project_id: str, example: str, spec_key: str, proposal:
     for project in registry["projects"].values():
         used.add(project["contract"].casefold())
         used.update(binding["path"].casefold() for binding in project["specifications"].values())
-    if name.casefold() in used or (REGISTRY_DIRECTORY / name).exists():
+    if name.casefold() in used or (registry_directory() / name).exists():
         raise PipelineError("specification identifier already registered")
     binding = {"path": name, "test_module": test_module, "test_function": test_function,
                "boundary_inputs": {} if boundary_inputs is None else copy.deepcopy(boundary_inputs)}

@@ -72,22 +72,35 @@ defined by the deployment runbook. A completed receipt can resume the next durab
 another provider call. `GO`, `BLOCKED` and `CANCELLED` do not launch extra
 waves; cancellation cannot undo an external effect already accepted.
 
-## Hosted controller wiring
+## Private projects (OPS-02)
 
-The hosted controller, attempt, stage and provider-accreditation workflows are
-deployment configuration and are not part of this repository. A deployment
-wires `factory_pipeline.cloud` into its own reviewed workflows with the
-permission model above: a Core-local job holds `contents: write` for the state
-ref, inference and candidate jobs hold no write permissions, and a GitHub App
-installed only on the client repository publishes the permitted ref.
+Private code, agent outputs and evidence must never reach this public
+repository, its logs or its refs. Each private project therefore runs the
+engine in its own private context:
 
-The engine reads these deployment settings: the `FACTORY_APP_ID` and
-`FACTORY_APP_INSTALLATION_ID` variables and the `FACTORY_APP_PRIVATE_KEY`
-secret for the App, and `CLAUDE_CODE_OAUTH_TOKEN` and `OPENCODE_API_KEY` for
-providers. Keep the App private key outside both repositories, and configure
-provider secrets only for an approved provider run. Repository identities in
-the code and fixtures use the placeholder `example-owner`; replace them with
-the deployment's reviewed values before use.
+1. Copy `docs/templates/factory-project.yml` to the private project as
+   `.github/workflows/factory.yml`. Pin `factory-route.yml` and
+   `factory-stage.yml` by the same reviewed full engine SHA, and pass that SHA
+   and the engine repository as `engine_sha` and `engine_repository`.
+2. Register the project in the private repository's `.factory/` directory:
+   `registry.json`, the project contract and the specifications. The same Core
+   validators and the code-level `ACCREDITED_TOOLCHAINS` gate apply.
+3. Install a GitHub App **only on that repository**, with Contents (read and
+   write), Issues (read) and Pull requests (read and write). Set the
+   `FACTORY_APP_ID` and `FACTORY_APP_INSTALLATION_ID` variables and the
+   `FACTORY_APP_PRIVATE_KEY` secret there. Set the provider secrets
+   `CLAUDE_CODE_OAUTH_TOKEN` and `OPENCODE_API_KEY` there as well. Never use
+   `secrets: inherit`.
+
+Every job then runs in the private repository: its logs, minutes, token and
+secrets. The reusable workflows fetch the engine at the pinned SHA and verify
+its runtime manifest before running. The durable ledger is the ref
+`refs/heads/factory-state/ledger` of the private repository
+(`project_state_book`). Anyone with write access to that repository is part of
+its trust base, including for the ledger ref.
+
+The engine never merges. The Pull Request it opens waits for a human merge
+decision.
 
 The Core ledger stores the authorization reservation and publication intent.
 A revocation committed before the intent prevents publication. An in-flight

@@ -1,0 +1,79 @@
+# Auditor accreditation of the engine (OPS-02). Synthetic records only: no
+# private code or evidence. Manual, owner-only, on main. It consumes included
+# OpenCode Go quota (one inference per case, four cases): run it only with the
+# owner's explicit authorization. Record the successful run and job IDs and
+# head SHA in docs/pilot/auditor-accreditation.json with a reviewed PR.
+name: Factory provider accreditation
+
+on:
+  workflow_dispatch:
+    inputs:
+      auditor:
+        description: Auditor model to accredit
+        type: choice
+        options: [mimo-v2.6-pro]
+        default: mimo-v2.6-pro
+
+permissions: {}
+
+concurrency:
+  group: factory-opencode-go
+  cancel-in-progress: false
+
+jobs:
+  opencode-go:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        auditor: ${{ fromJSON(format('["{0}"]', inputs.auditor)) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch and verify the exact engine revision
+        run: |
+          set -euo pipefail
+          git init -q src
+          cd src
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B -c 'import runpy; from pathlib import Path; v = runpy.run_path(".github/actions/factory-engine/verify.py"); assert v["payload"](Path.cwd()) == v["MANIFEST"].read_bytes()'
+      - name: Check quota and exact Auditor model
+        id: preflight
+        working-directory: src
+        env:
+          ACCREDITATION_MODEL: ${{ matrix.auditor }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import re
+          from factory_pipeline.providers import OpenCodeGo
+
+          key = os.environ["OPENCODE_API_KEY"].strip()
+          if not re.fullmatch(r"[A-Za-z0-9_.-]{20,200}", key):
+              raise SystemExit("OPENCODE_API_KEY must contain the raw OpenCode Go token")
+          client = OpenCodeGo(key)
+          print("OpenCode Go usage percentages:", client.usage_gate())
+          model = os.environ["ACCREDITATION_MODEL"]
+          client.require_model(model)
+          print("Listed model:", model)
+          PY
+      - name: Accredit Auditor on the four prepared cases
+        working-directory: src
+        env:
+          ACCREDITATION_MODEL: ${{ matrix.auditor }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          PYTHONPATH: .
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import runpy
+
+          os.environ["OPENCODE_API_KEY"] = os.environ["OPENCODE_API_KEY"].strip()
+          runpy.run_path("tests/evaluate_auditor.py", run_name="__main__")
+          PY

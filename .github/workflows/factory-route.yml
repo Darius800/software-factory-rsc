@@ -1,0 +1,90 @@
+# OPS-02 reusable router. A private project repository calls it, pinned by
+# full SHA, on an owner-labelled issue or a manual dispatch. It admits only a
+# direct owner request for a project registered in the caller's .factory
+# directory. It holds no write permission and no secret.
+name: Factory route
+
+on:
+  workflow_call:
+    inputs:
+      engine_repository:
+        type: string
+        required: true
+      engine_sha:
+        type: string
+        required: true
+      operation:
+        type: string
+        default: ''
+      project:
+        type: string
+        default: ''
+      spec_key:
+        type: string
+        default: ''
+      comment_id:
+        type: string
+        default: ''
+    outputs:
+      operation:
+        value: ${{ jobs.route.outputs.operation }}
+      project:
+        value: ${{ jobs.route.outputs.project }}
+      spec_key:
+        value: ${{ jobs.route.outputs.spec_key }}
+      comment_id:
+        value: ${{ jobs.route.outputs.comment_id }}
+
+permissions: {}
+
+jobs:
+  route:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      operation: ${{ steps.route.outputs.operation }}
+      project: ${{ steps.route.outputs.project }}
+      spec_key: ${{ steps.route.outputs.spec_key }}
+      comment_id: ${{ steps.route.outputs.comment_id }}
+    steps:
+      - name: Fetch and verify the exact engine revision
+        env:
+          ENGINE: ${{ inputs.engine_repository }}
+          ENGINE_SHA: ${{ inputs.engine_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$ENGINE" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$ ]]
+          [[ "${ENGINE#*/}" != "." && "${ENGINE#*/}" != ".." ]]
+          [[ "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q engine
+          cd engine
+          git fetch -q --depth 1 "https://github.com/$ENGINE" "$ENGINE_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$ENGINE_SHA"
+          python3 -B -c 'import runpy; from pathlib import Path; v = runpy.run_path(".github/actions/factory-engine/verify.py"); assert v["payload"](Path.cwd()) == v["MANIFEST"].read_bytes()'
+      - name: Fetch the project registration
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q project
+          cd project
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD -- .factory
+          test -d .factory && test ! -L .factory
+      - name: Verify project and owner intent
+        id: route
+        working-directory: engine
+        env:
+          FACTORY_ENGINE_REPOSITORY: ${{ inputs.engine_repository }}
+          FACTORY_ENGINE_SHA: ${{ inputs.engine_sha }}
+          FACTORY_ENGINE_WORKFLOW: .github/workflows/factory-route.yml
+          FACTORY_REGISTRY_DIR: ${{ github.workspace }}/project/.factory
+          FACTORY_OPERATION: ${{ inputs.operation }}
+          FACTORY_PROJECT_ID: ${{ inputs.project }}
+          FACTORY_SPEC_KEY: ${{ inputs.spec_key }}
+          FACTORY_COMMENT_ID: ${{ inputs.comment_id }}
+        run: python3 -B -m factory_pipeline.intake
