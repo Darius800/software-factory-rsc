@@ -12,11 +12,13 @@ reserves that call in one CAS commit. Nothing relaxes the Auditor contract.
 
 A reserved call whose outcome is unknown (the provider timed out) has no
 receipt. It stays reserved and consumed forever and is never retried
-automatically. The owner may authorize one further, independent call for it
-with a separate ``factory-audit-recovery-unknown`` block. That block binds the
-exact reserved receipt bytes, the failure code read from the failed job, and
-the failed run *and job*, which must be a trusted, failed Auditor job of a run
-admitted for this task at the same engine SHA.
+automatically. The reserving run stores its identity with the reservation,
+and on an unknown outcome durably records the diagnostic for that exact call.
+The owner may authorize one further, independent call with a separate
+``factory-audit-recovery-unknown`` block. That block binds the exact reserved
+receipt bytes, the recorded failure code, and the failed run *and job*. They
+must be the run that made this reservation, its recorded stage runner, and
+the single failed Auditor job of a trusted run at the same engine SHA.
 """
 
 import hashlib
@@ -287,6 +289,13 @@ def main(argv: list[str] | None = None) -> int:
     if len(unknown) != (2 if reserved else 0):
         raise PipelineError("a reserved receipt needs <job_id> <code>; an invalid one takes neither")
     failed_run = {"id": run_id, "attempt": int(attempt), **({"job": unknown[0]} if reserved else {})}
+    if reserved:
+        observed = optional_blob(f"outcomes/{key}.json")
+        observed = load_strict(observed) if observed else None
+        if (observed is None or observed["code"] != unknown[1]
+                or {"id": observed["run"]["id"], "attempt": observed["run"]["attempt"]}
+                != {"id": run_id, "attempt": int(attempt)}):
+            raise PipelineError("the reserved call has no durable unknown outcome for this run and code")
     now = datetime.now(timezone.utc).replace(microsecond=0)
     issued = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     expires = min(parse_time(auth["expires_at"]), now + MAX_VALIDITY).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -48,6 +48,20 @@ def recovery_call_key(invalid_key: str, recovery_nonce: str) -> str:
     return digest({"recovers": invalid_key, "recovery": nonce_key(recovery_nonce)})[7:]
 
 
+def _run_identity(run: Any) -> dict:
+    if (not isinstance(run, dict) or set(run) != {"id", "attempt", "runner"}
+            or not isinstance(run["id"], str) or not re.fullmatch(r"[1-9][0-9]*", run["id"])
+            or type(run["attempt"]) is not int or run["attempt"] < 1
+            or not isinstance(run["runner"], str) or not run["runner"]):
+        raise StateError("invalid reserving run identity")
+    return {"id": run["id"], "attempt": run["attempt"], "runner": run["runner"]}
+
+
+def _reservation_run(task_id: str, key: str, run: dict | None) -> dict:
+    """Write-once identity of the hosted run and stage runner that reserved a call."""
+    return {} if run is None else {f"tasks/{task_id}/reservations/{key}.json": _json(_run_identity(run))}
+
+
 def _json(data: Any) -> bytes:
     return canonical_bytes(data) + b"\n"
 
@@ -175,7 +189,7 @@ class StateBook:
 
     def record_call(self, task_id: str, key: str, snapshot: dict, auth: dict,
                     response: dict | None = None, *, failure: dict | None = None,
-                    limit: int | None = None) -> None:
+                    limit: int | None = None, run: dict | None = None) -> None:
         if failure is not None and (response is not None or failure.get("outcome") not in ("invalid", "rejected")):
             raise StateError("invalid terminal inference receipt")
         path = f"tasks/{task_id}/calls/{key}.json"
@@ -196,7 +210,7 @@ class StateBook:
                 prefix = f"tasks/{task_id}/calls/"
                 if limit is not None and sum(name.startswith(prefix) for name in files) >= limit:
                     raise StateError("task inference budget exhausted")
-                return {path: _json({"status": "reserved"})}
+                return {path: _json({"status": "reserved"}), **_reservation_run(task_id, key, run)}
             if previous != {"status": "reserved"}:
                 raise StateError("inference receipt already recorded or no call reserved")
             if f"tasks/{task_id}/recoveries/{key}.json" in files:
@@ -244,6 +258,44 @@ class StateBook:
         raw = self.store.snapshot().files.get(f"tasks/{task_id}/calls/{key}.json")
         return hashlib.sha256(raw).hexdigest() if raw else None
 
+    def unknown_outcome(self, task_id: str, key: str) -> dict | None:
+        """The diagnostic the reserving run durably recorded for a call of unknown outcome, if any."""
+        raw = self.store.snapshot().files.get(f"tasks/{task_id}/outcomes/{key}.json")
+        return load_strict(raw) if raw else None
+
+    def record_unknown_outcome(self, task_id: str, key: str, snapshot: dict, auth: dict,
+                               diagnostic: dict, run: dict) -> None:
+        """Bind an unknown-outcome diagnostic to the reservation made by this same run.
+
+        Observation only: the reservation stays reserved, consumed and
+        non-replayable. Written at most once, and only by the run whose
+        identity was stored with the reservation.
+        """
+        auth_digest = digest(auth)
+        if diagnostic.get("outcome") != "unknown" or not isinstance(diagnostic.get("code"), str):
+            raise StateError("only an outcome unknown diagnostic can be recorded")
+        record = {"code": diagnostic["code"], "outcome": "unknown", "run": _run_identity(run)}
+        calls, outcome = f"tasks/{task_id}/calls/{key}.json", f"tasks/{task_id}/outcomes/{key}.json"
+
+        def build(files):
+            lock = load_strict(files.get("locks/active-task.json", b"null"))
+            task = load_strict(files.get(f"tasks/{task_id}/task.json", b"null"))
+            if (not lock or lock["task_id"] != task_id or lock["authorization_digest"] != auth_digest
+                    or task != snapshot or _revoked(files, nonce_key(auth["nonce"]))
+                    or parse_time(self.clock()) >= parse_time(auth["expires_at"])):
+                raise StateError("unknown outcome lacks durable task authority")
+            if outcome in files or f"tasks/{task_id}/recoveries/{key}.json" in files:
+                raise StateError("unknown outcome already recorded or recovered")
+            reserved_by = files.get(f"tasks/{task_id}/reservations/{key}.json")
+            if (load_strict(files.get(calls, b"null")) != {"status": "reserved"} or reserved_by is None
+                    or load_strict(reserved_by) != record["run"]):
+                raise StateError("call not reserved by this run or reserved by another run")
+            return {outcome: _json(record),
+                    **self._audit_changes(files, task_id, "inference_outcome_unknown",
+                                          {"call_key": key, **record})}
+
+        self._update(build, f"factory: record unknown outcome for {task_id}")
+
     def admitted_run_task(self, run_id: str, attempt: int) -> str | None:
         """The task a hosted run attempt was durably admitted for, if any."""
         suffix = f"/{run_id}-{attempt}.json"
@@ -257,7 +309,7 @@ class StateBook:
         return load_strict(raw)["call_key"] if raw else None
 
     def reserve_recovery(self, task_id: str, invalid_key: str, recovery: dict, snapshot: dict, auth: dict,
-                         *, limit: int | None = None) -> str:
+                         *, limit: int | None = None, run: dict | None = None) -> str:
         """Consume a recovery nonce and reserve one independent call, in a single CAS commit.
 
         The invalid receipt stays byte-identical. Each invalid receipt admits at
@@ -301,6 +353,15 @@ class StateBook:
                     raise StateError("no reserved receipt of unknown outcome to recover")
                 if hashlib.sha256(raw).hexdigest() != bound["sha256"]:
                     raise StateError("reserved receipt differs from the authorized one")
+                # The diagnostic must come from the run that made this reservation, not any failed run.
+                observed = load_strict(files.get(f"tasks/{task_id}/outcomes/{invalid_key}.json", b"null"))
+                reserved_by = load_strict(files.get(f"tasks/{task_id}/reservations/{invalid_key}.json", b"null"))
+                failed = recovery["failed_run"]
+                if (not observed or not reserved_by or observed["run"] != reserved_by
+                        or observed["code"] != bound["code"]
+                        or {"id": failed["id"], "attempt": failed["attempt"]}
+                        != {"id": reserved_by["id"], "attempt": reserved_by["attempt"]}):
+                    raise StateError("unknown outcome is not bound to the authorized run")
             else:
                 if raw is None or load_strict(raw).get("status") != "invalid":
                     raise StateError("no invalid receipt to recover")
@@ -324,6 +385,7 @@ class StateBook:
                     marker: _json({"call_key": call_key, "recovery_digest": recovery_digest,
                                    "invalid_receipt_sha256": bound["sha256"]}),
                     f"{calls}{call_key}.json": _json({"status": "reserved"}),
+                    **_reservation_run(task_id, call_key, run),
                     **self._audit_changes(files, task_id,
                                           "unknown_recovery_reserved" if unknown else "recovery_reserved", data)}
 

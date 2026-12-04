@@ -1164,10 +1164,11 @@ def _prove_evidence(core, ctx, task, registered):
             raise PipelineError("no started trusted runner for the durable stage receipt")
 
 
-def _failed_auditor_run(core, registered, comment_id, run_id, attempt, current_run, job_id=None):
+def _failed_auditor_run(core, registered, comment_id, run_id, attempt, current_run, job_id=None, runner=None):
     """The named run is a trusted controller run for this task whose Auditor stage ran and failed.
 
-    With ``job_id`` the single failed Auditor job must be exactly that job.
+    With ``job_id`` the single failed Auditor job must be exactly that job; with
+    ``runner`` it must be the stage runner that reserved the call.
     """
     if run_id == current_run:
         return False
@@ -1183,6 +1184,8 @@ def _failed_auditor_run(core, registered, comment_id, run_id, attempt, current_r
                 if job.get("name", "").split(" / ")[-1] in {f"attempt-{n}-auditor" for n in range(1, 4)}
                 and job.get("conclusion") == "failure"]
     if job_id is not None and (len(auditors) != 1 or str(auditors[0].get("id")) != job_id):
+        return False
+    if runner is not None and (len(auditors) != 1 or auditors[0].get("name", "").split(" / ")[-1] != runner):
         return False
     return len(auditors) == 1 and any(step.get("name") == "Advance durable stage"
                                       and step.get("conclusion") == "failure"
@@ -1201,6 +1204,15 @@ def _audit_recovery(core, api, ctx, registered, comment_id, auth, invalid_key, r
     if found is None:
         return None
     authorized, recovery_comment = found
+    observed = None
+    if kind == "unknown":
+        # The diagnostic must be the one the reserving run recorded for this exact reservation.
+        observed = ctx.book.unknown_outcome(ctx.task_id, invalid_key)
+        failed = authorized["failed_run"]
+        if (observed is None or observed["code"] != authorized["reserved_receipt"]["code"]
+                or {"id": observed["run"]["id"], "attempt": observed["run"]["attempt"]}
+                != {"id": failed["id"], "attempt": failed["attempt"]}):
+            raise PipelineError("NOT_READY: unknown outcome is not bound to this reservation and run")
     task = pipeline._load(ctx)
     recovery.check_binding(
         authorized, task_id=ctx.task_id, repository=repository, issue=issue, auth=auth,
@@ -1210,7 +1222,8 @@ def _audit_recovery(core, api, ctx, registered, comment_id, auth, invalid_key, r
         run_trusted=lambda run_id, attempt, job=None: (
             # An unknown outcome has no receipt: the failed run must be durably admitted for this task.
             (job is None or ctx.book.admitted_run_task(run_id, attempt) == ctx.task_id)
-            and _failed_auditor_run(core, registered, comment_id, run_id, attempt, ctx.run["id"], job)))
+            and _failed_auditor_run(core, registered, comment_id, run_id, attempt, ctx.run["id"], job,
+                                    observed["run"]["runner"] if observed else None)))
     if not recovery.still_posted(api, registered.owner, repository, issue, recovery_comment, authorized):
         raise PipelineError("NOT_READY: audit recovery comment changed or withdrawn")
     print(canonical_bytes({"recovery": "authorized", "comment_id": recovery_comment,

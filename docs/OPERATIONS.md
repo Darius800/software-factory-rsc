@@ -94,13 +94,18 @@ The `factory-audit-recovery-unknown` block is single-use. It binds:
 
 The engine refuses it unless all of the following hold:
 
-- the job is the single failed Auditor job of a trusted controller run at the same engine SHA;
+- the run made this exact reservation (`reservations/<key>.json`) and durably recorded its
+  diagnostic for it (`outcomes/<key>.json`), with the same code;
+- the job is that run's single failed Auditor job, with the recorded stage runner, in a trusted
+  controller run at the same engine SHA;
 - that run was admitted for this task in the ledger;
 - the task is still locked, unrevoked, unmodified and unexpired.
 
 The recovery reserves a new call key, which counts against
 `max_agent_invocations_per_task`. The old reservation can no longer receive a
-receipt. Invalid-receipt and unknown-outcome recoveries share the cap of two
+receipt. An earlier failed run, or a run that only refused with
+`inference_reserved`, cannot be cited for a later reservation. If the
+diagnostic record is lost, the reservation cannot be recovered. Invalid-receipt and unknown-outcome recoveries share the cap of two
 recoveries per task. A second timeout needs a new authorization. The Auditor
 request timeout is 600 s, within the provider bound of 720 s.
 

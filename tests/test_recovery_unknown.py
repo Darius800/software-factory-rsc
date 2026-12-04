@@ -47,7 +47,7 @@ class UnknownOutcomeRecoveryTests(unittest.TestCase):
         pl.security(self.ctx, scanner_pass)
         pl.review(self.ctx, {"status": "CLEAN", "detail": "synthetic"})
         self.assertEqual(pl._load(self.ctx).state, "REVIEWED")
-        self.book.admit_run(self.ctx.task_id, "99", 1, "2026-11-27", 20)   # the failed run belongs to this task
+        self.ctx.runner = "attempt-1-auditor"
         self.calls, self.trusted = [], []
 
     def tearDown(self):
@@ -68,8 +68,8 @@ class UnknownOutcomeRecoveryTests(unittest.TestCase):
         return provider
 
     def recover(self, key, receipt):
-        def failed(core, registered, comment_id, run_id, attempt, current_run, job_id=None):
-            self.trusted.append((run_id, attempt, job_id, current_run))
+        def failed(core, registered, comment_id, run_id, attempt, current_run, job_id=None, runner=None):
+            self.trusted.append((run_id, attempt, job_id, current_run, runner))
             return True
         with patch.object(cloud, "_failed_auditor_run", side_effect=failed):
             return cloud._audit_recovery(None, self.api, self.ctx, SimpleNamespace(owner=OWNER), "501",
@@ -79,11 +79,19 @@ class UnknownOutcomeRecoveryTests(unittest.TestCase):
         none = dict(tester=None, developer=None, executor=None, scanner=None, reviewer=None)
         return advance(self.ctx, **none, auditor=provider, auditor_accredited=True, auditor_recovery=self.recover)
 
-    def timeout(self):
+    def as_run(self, run_id):
+        """The next stage executes as this hosted run, durably admitted for the task."""
+        self.ctx.run = {"id": run_id, "attempt": 1}
+        self.book.admit_run(self.ctx.task_id, run_id, 1, "2026-11-27", 20)
+
+    def timeout(self, run_id="99"):
+        """A run that reserves the current Auditor call and times out; later steps run as run 100."""
+        self.as_run(run_id)
         with self.assertRaises(StageFailure) as failure:
             self.step(self.auditor(StageFailure("provider_timeout", "unknown", "lost")))
         self.assertEqual(failure.exception.diagnostic["outcome"], "unknown")
         self.calls.clear()
+        self.as_run("100")
         key = digest(pl.task_to_json(pl._load(self.ctx)))[7:]
         self.assertEqual(self.raw(key), RESERVED)
         return key
@@ -134,7 +142,7 @@ class UnknownOutcomeRecoveryTests(unittest.TestCase):
         self.assertEqual(self.step(self.auditor(self.good)).state, "AUDITED")
         new_key = recovery_call_key(key, block["nonce"])
         self.assertEqual(self.calls, [new_key])
-        self.assertEqual(self.trusted, [("99", 1, "777", "100")])
+        self.assertEqual(self.trusted, [("99", 1, "777", "100", "attempt-1-auditor")])
         self.assertEqual(self.raw(key), RESERVED)                       # consumed, outcome still unknown
         self.assertEqual(self.book.call_receipt(self.ctx.task_id, new_key),
                          {"status": "received", "response": self.good})
@@ -205,7 +213,7 @@ class UnknownOutcomeRecoveryTests(unittest.TestCase):
     def test_failed_run_must_be_admitted_for_this_task_and_trusted(self):
         key = self.timeout()
         self.post(key, failed_run={"id": "98", "attempt": 1, "job": "777"})
-        with self.assertRaisesRegex(PipelineError, "untrusted or non-failed run"):
+        with self.assertRaisesRegex(PipelineError, "not bound to this reservation"):
             self.step(lambda task: self.fail("run of another task"))
         self.post(key)
         with patch.object(cloud, "_failed_auditor_run", return_value=False), \
@@ -307,20 +315,22 @@ class UnknownOutcomeRecoveryTests(unittest.TestCase):
     def test_a_second_timeout_needs_a_new_authorization_and_the_cap_is_shared(self):
         key = self.timeout()
         self.post(key)
+        self.as_run("105")
         with self.assertRaises(StageFailure):
             self.step(self.auditor(StageFailure("provider_timeout", "unknown", "lost again")))
+        self.as_run("100")
         second = recovery_call_key(key, "U" * 32)
         self.assertEqual(self.raw(second), RESERVED)
         self.calls.clear()
         with self.assertRaises(StageFailure) as failure:                 # spent recovery is not reused
             self.step(lambda task: self.fail("recovery reused"))
         self.assertEqual(failure.exception.diagnostic["code"], "inference_reserved")
-        self.book.admit_run(self.ctx.task_id, "105", 1, "2026-11-27", 20)
         self.post(second, comment_id="602", nonce="V" * 32, failed_run={"id": "105", "attempt": 1, "job": "778"})
+        self.as_run("106")
         with self.assertRaises(StageFailure):
             self.step(self.auditor(StageFailure("provider_timeout", "unknown", "third")))
+        self.as_run("100")
         third = recovery_call_key(second, "V" * 32)
-        self.book.admit_run(self.ctx.task_id, "106", 1, "2026-11-27", 20)
         self.post(third, comment_id="603", nonce="W" * 32, failed_run={"id": "106", "attempt": 1, "job": "779"})
         with self.assertRaises(StageFailure) as capped:
             self.step(lambda task: self.fail("recovery cap exceeded"))
@@ -329,6 +339,86 @@ class UnknownOutcomeRecoveryTests(unittest.TestCase):
         self.assertEqual(MAX_RECOVERIES, 2)
         for item in (key, second, third):
             self.assertEqual(self.raw(item), RESERVED)
+
+    # ---- regression: the diagnostic is bound to the reserving run, job and reservation -----
+
+    def test_an_earlier_failed_run_cannot_recover_a_later_reservation(self):
+        key = self.timeout("99")
+        self.post(key)
+        self.as_run("105")
+        with self.assertRaises(StageFailure):
+            self.step(self.auditor(StageFailure("provider_timeout", "unknown", "lost again")))
+        self.as_run("100")
+        second = recovery_call_key(key, "U" * 32)
+        self.assertEqual(self.book.unknown_outcome(self.ctx.task_id, second)["run"],
+                         {"id": "105", "attempt": 1, "runner": "attempt-1-auditor"})
+        self.calls.clear()
+        self.post(second, comment_id="602", nonce="V" * 32)                     # reuses run 99 / job 777
+        with self.assertRaisesRegex(PipelineError, "not bound to this reservation"):
+            self.step(lambda task: self.fail("earlier run reused"))
+        block = self.h.api.comments.pop("602")
+        self.assertIn('"id":"99"', block["body"])
+        with self.assertRaisesRegex(StateError, "not bound to the authorized run"):
+            self.reserve(self.book, second, recovery.validate(
+                recovery.load_strict(recovery.UNKNOWN_BLOCK.findall(block["body"])[0]), "unknown"))
+        self.assertIsNone(self.book.recovered_call(self.ctx.task_id, second))
+        self.post(second, comment_id="603", nonce="V" * 32, failed_run={"id": "105", "attempt": 1, "job": "778"})
+        self.assertEqual(self.step(self.auditor(self.good)).state, "AUDITED")
+        self.assertEqual(self.calls, [recovery_call_key(second, "V" * 32)])
+
+    def test_a_run_that_only_refused_cannot_be_cited(self):
+        key = self.timeout("99")
+        self.as_run("101")
+        with self.assertRaises(StageFailure) as refused:          # Auditor job fails without any call
+            self.step(lambda task: self.fail("automatic retry"))
+        self.assertEqual(refused.exception.diagnostic["code"], "inference_reserved")
+        self.as_run("100")
+        self.post(key, failed_run={"id": "101", "attempt": 1, "job": "780"})
+        with self.assertRaisesRegex(PipelineError, "not bound to this reservation"):
+            self.step(lambda task: self.fail("refusing run cited"))
+        self.assertIsNone(self.book.recovered_call(self.ctx.task_id, key))
+
+    def test_without_a_durable_unknown_outcome_the_reservation_is_not_recoverable(self):
+        self.as_run("99")
+        with patch.object(StateBook, "record_unknown_outcome", side_effect=StateError("lost")), \
+                self.assertRaises(StageFailure) as failure:
+            self.step(self.auditor(StageFailure("provider_timeout", "unknown", "lost")))
+        self.assertEqual(failure.exception.diagnostic["code"], "provider_timeout")   # original error kept
+        self.as_run("100")
+        key = digest(pl.task_to_json(pl._load(self.ctx)))[7:]
+        self.assertIsNone(self.book.unknown_outcome(self.ctx.task_id, key))
+        self.calls.clear()
+        self.post(key)
+        with self.assertRaisesRegex(PipelineError, "not bound to this reservation"):
+            self.step(lambda task: self.fail("unbound diagnostic"))
+        self.assertEqual(self.raw(key), RESERVED)
+
+    def test_the_unknown_outcome_record_is_written_once_by_the_reserving_run(self):
+        key = self.timeout("99")
+        outcome = self.book.unknown_outcome(self.ctx.task_id, key)
+        self.assertEqual(outcome, {"code": "provider_timeout", "outcome": "unknown",
+                                   "run": {"id": "99", "attempt": 1, "runner": "attempt-1-auditor"}})
+        snapshot = pl.task_to_json(pl._load(self.ctx))
+        diagnostic = {"code": "provider_timeout", "outcome": "unknown", "stage": "auditor"}
+        for run, reason in (({"id": "99", "attempt": 1, "runner": "attempt-1-auditor"}, "already recorded"),
+                            ({"id": "105", "attempt": 1, "runner": "attempt-1-auditor"}, "already recorded")):
+            with self.subTest(run=run), self.assertRaisesRegex(StateError, reason):
+                self.book.record_unknown_outcome(self.ctx.task_id, key, snapshot, self.h.auth, diagnostic, run)
+        with self.assertRaisesRegex(StateError, "reserved by another run"):
+            self.book.record_unknown_outcome(self.ctx.task_id, "e" * 64, snapshot, self.h.auth, diagnostic,
+                                             {"id": "99", "attempt": 1, "runner": "attempt-1-auditor"})
+        with self.assertRaisesRegex(StateError, "outcome unknown"):
+            self.book.record_unknown_outcome(self.ctx.task_id, key, snapshot, self.h.auth,
+                                             {**diagnostic, "outcome": "invalid"},
+                                             {"id": "99", "attempt": 1, "runner": "attempt-1-auditor"})
+
+    def test_failed_run_and_code_must_match_the_durable_outcome_in_the_ledger(self):
+        key = self.timeout("99")
+        block = self.post(key)
+        for run in ({"id": "98", "attempt": 1, "job": "777"}, {"id": "99", "attempt": 2, "job": "777"}):
+            with self.subTest(run=run), self.assertRaisesRegex(StateError, "not bound to the authorized run"):
+                self.reserve(self.book, key, {**block, "failed_run": run})
+        self.reserve(self.book, key, block)
 
     # ---- operator CLI helpers --------------------------------------------------------------
 
@@ -390,6 +480,10 @@ class FailedAuditorJobTests(unittest.TestCase):
             self.assertTrue(cloud._failed_auditor_run(self.core(), None, "501", "99", 1, "100", "777"))
             self.assertFalse(cloud._failed_auditor_run(self.core(), None, "501", "99", 1, "100", "778"))
             self.assertTrue(cloud._failed_auditor_run(self.core(), None, "501", "99", 1, "100"))
+            self.assertTrue(cloud._failed_auditor_run(self.core(), None, "501", "99", 1, "100", "777",
+                                                      "attempt-2-auditor"))
+            self.assertFalse(cloud._failed_auditor_run(self.core(), None, "501", "99", 1, "100", "777",
+                                                       "attempt-1-auditor"))
 
 
 class AuditorTimeoutTests(unittest.TestCase):
