@@ -72,6 +72,43 @@ defined by the deployment runbook. A completed receipt can resume the next durab
 another provider call. `GO`, `BLOCKED` and `CANCELLED` do not launch extra
 waves; cancellation cannot undo an external effect already accepted.
 
+### Auditor call with unknown outcome
+
+When an Auditor call ends with `provider_timeout`, its outcome is unknown. The
+reservation `{"status":"reserved"}` then stays consumed and byte-identical. The
+engine never turns it into an invalid receipt and never retries it. A later run
+stops with `inference_reserved` until the owner authorizes one further call:
+
+1. Read the failed run ID, attempt and Auditor job ID, and the job's diagnostic
+   line, for example `{"code":"provider_timeout","outcome":"unknown","stage":"auditor"}`.
+2. Generate the block from the fetched state ref, with the same engine SHA:
+   `python -B -m factory_pipeline.recovery <state-ref> <project> <spec_key> <task_id> <run_id> <attempt> <job_id> provider_timeout`.
+3. Post the printed comment, unedited, on the specification issue. Then dispatch
+   the next wave with the original `comment_id`.
+
+The `factory-audit-recovery-unknown` block is single-use. It binds:
+
+- the task, the original authorization digest, and the candidate and tests SHAs;
+- the reserved receipt key and bytes, and the policy and budget;
+- the failed run and job.
+
+The engine refuses it unless all of the following hold:
+
+- the run made this exact reservation (`reservations/<key>.json`) and durably recorded its
+  diagnostic for it (`outcomes/<key>.json`), with the same code;
+- the job is that run's single failed Auditor job, with the recorded stage runner, in a trusted
+  controller run at the same engine SHA;
+- that run was admitted for this task in the ledger;
+- the task is still locked, unrevoked, unmodified and unexpired.
+
+The recovery reserves a new call key, which counts against
+`max_agent_invocations_per_task`. The old reservation can no longer receive a
+receipt. An earlier failed run, or a run that only refused with
+`inference_reserved`, cannot be cited for a later reservation. If the
+diagnostic record is lost, the reservation cannot be recovered. Invalid-receipt and unknown-outcome recoveries share the cap of two
+recoveries per task. A second timeout needs a new authorization. The Auditor
+request timeout is 600 s, within the provider bound of 720 s.
+
 ## Private projects (OPS-02)
 
 Private code, agent outputs and evidence must never reach this public

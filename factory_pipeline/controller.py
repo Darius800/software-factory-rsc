@@ -87,10 +87,13 @@ def advance(
     def invoke(provider, recover=None):
         snapshot = pipeline.task_to_json(task)
         key = digest(snapshot)[7:]
+        # The hosted run and stage runner that reserve a call; binds a later unknown outcome.
+        identity = ({"id": ctx.run["id"], "attempt": ctx.run["attempt"], "runner": ctx.runner}
+                    if ctx.runner else None)
         try:
             receipt = ctx.book.call_receipt(ctx.task_id, key)
             # Replay: follow write-once recovery links to the latest independent attempt.
-            while receipt is not None and receipt["status"] == "invalid":
+            while receipt is not None and receipt["status"] in ("invalid", "reserved"):
                 successor = ctx.book.recovered_call(ctx.task_id, key)
                 if successor is None:
                     break
@@ -102,8 +105,10 @@ def advance(
             if receipt["status"] == "received":
                 return receipt["response"]
             stored = receipt.get("diagnostic") or {}
-            authorized = (recover(key, receipt) if receipt["status"] == "invalid" and recover is not None
-                          else None)
+            # Only an explicit owner recovery reopens an invalid receipt or a reservation of
+            # unknown outcome; nothing is ever retried automatically.
+            authorized = (recover(key, receipt) if receipt["status"] in ("invalid", "reserved")
+                          and recover is not None else None)
             if authorized is None:
                 if receipt["status"] in ("invalid", "rejected"):
                     raise StageFailure(stored["code"], stored["outcome"], "terminal inference receipt",
@@ -113,19 +118,22 @@ def advance(
             try:
                 ctx.check_budget()
                 limits = {} if ctx.inference_limit is None else {"limit": ctx.inference_limit}
-                key = ctx.book.reserve_recovery(ctx.task_id, key, authorized, snapshot, auth, **limits)
+                key = ctx.book.reserve_recovery(ctx.task_id, key, authorized, snapshot, auth, run=identity,
+                                                **limits)
             except Exception as exc:
                 raise StageFailure("recovery_reservation", "unknown",
                                    "NOT_READY: audit recovery could not be reserved") from exc
             reserved = True
             print(canonical_bytes({"recovery": "reserved", "call_key": key,
-                                   "invalid_receipt": authorized["invalid_receipt"]["key"]}).decode(), flush=True)
+                                   "invalid_receipt": (authorized.get("invalid_receipt")
+                                                       or authorized["reserved_receipt"])["key"]}).decode(), flush=True)
 
         def record(response=None, *, failure=None):
             try:
                 ctx.check_budget()
                 limits = {} if ctx.inference_limit is None else {"limit": ctx.inference_limit}
-                ctx.book.record_call(ctx.task_id, key, snapshot, auth, response, failure=failure, **limits)
+                ctx.book.record_call(ctx.task_id, key, snapshot, auth, response, failure=failure,
+                                     run=identity if response is None and failure is None else None, **limits)
             except Exception as exc:
                 if failure is not None:
                     outcome = failure["outcome"]
@@ -146,6 +154,14 @@ def advance(
         except StageFailure as exc:
             if exc.diagnostic["outcome"] in ("rejected", "invalid"):
                 record(failure=exc.diagnostic)
+            elif exc.diagnostic["outcome"] == "unknown" and recover is not None and identity is not None:
+                # Observation only; the reservation stays consumed. If this write is lost the
+                # reservation simply cannot be recovered (fail closed).
+                try:
+                    ctx.book.record_unknown_outcome(ctx.task_id, key, snapshot, auth, exc.diagnostic, identity)
+                except Exception:
+                    print(canonical_bytes({"unknown_outcome": "not recorded", "call_key": key}).decode(),
+                          flush=True)
             raise
         record(response)
         return response
