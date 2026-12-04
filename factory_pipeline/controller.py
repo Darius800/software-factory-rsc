@@ -90,7 +90,7 @@ def advance(
         try:
             receipt = ctx.book.call_receipt(ctx.task_id, key)
             # Replay: follow write-once recovery links to the latest independent attempt.
-            while receipt is not None and receipt["status"] == "invalid":
+            while receipt is not None and receipt["status"] in ("invalid", "reserved"):
                 successor = ctx.book.recovered_call(ctx.task_id, key)
                 if successor is None:
                     break
@@ -102,8 +102,10 @@ def advance(
             if receipt["status"] == "received":
                 return receipt["response"]
             stored = receipt.get("diagnostic") or {}
-            authorized = (recover(key, receipt) if receipt["status"] == "invalid" and recover is not None
-                          else None)
+            # Only an explicit owner recovery reopens an invalid receipt or a reservation of
+            # unknown outcome; nothing is ever retried automatically.
+            authorized = (recover(key, receipt) if receipt["status"] in ("invalid", "reserved")
+                          and recover is not None else None)
             if authorized is None:
                 if receipt["status"] in ("invalid", "rejected"):
                     raise StageFailure(stored["code"], stored["outcome"], "terminal inference receipt",
@@ -119,7 +121,8 @@ def advance(
                                    "NOT_READY: audit recovery could not be reserved") from exc
             reserved = True
             print(canonical_bytes({"recovery": "reserved", "call_key": key,
-                                   "invalid_receipt": authorized["invalid_receipt"]["key"]}).decode(), flush=True)
+                                   "invalid_receipt": (authorized.get("invalid_receipt")
+                                                       or authorized["reserved_receipt"])["key"]}).decode(), flush=True)
 
         def record(response=None, *, failure=None):
             try:

@@ -199,6 +199,9 @@ class StateBook:
                 return {path: _json({"status": "reserved"})}
             if previous != {"status": "reserved"}:
                 raise StateError("inference receipt already recorded or no call reserved")
+            if f"tasks/{task_id}/recoveries/{key}.json" in files:
+                # An authorized recovery replaced this reservation; its outcome stays unknown forever.
+                raise StateError("reservation superseded by an authorized recovery")
             if failure is not None:
                 return {path: _json({"status": failure["outcome"], "diagnostic": failure}),
                         **self._audit_changes(files, task_id, "inference_failed", failure)}
@@ -241,6 +244,13 @@ class StateBook:
         raw = self.store.snapshot().files.get(f"tasks/{task_id}/calls/{key}.json")
         return hashlib.sha256(raw).hexdigest() if raw else None
 
+    def admitted_run_task(self, run_id: str, attempt: int) -> str | None:
+        """The task a hosted run attempt was durably admitted for, if any."""
+        suffix = f"/{run_id}-{attempt}.json"
+        found = {load_strict(raw)["task_id"] for name, raw in self.store.snapshot().files.items()
+                 if name.startswith("runs/") and name.endswith(suffix)}
+        return found.pop() if len(found) == 1 else None
+
     def recovered_call(self, task_id: str, key: str) -> str | None:
         """The call key that an authorized recovery reserved for an invalid receipt, if any."""
         raw = self.store.snapshot().files.get(f"tasks/{task_id}/recoveries/{key}.json")
@@ -253,7 +263,13 @@ class StateBook:
         The invalid receipt stays byte-identical. Each invalid receipt admits at
         most one recovery, each recovery nonce is consumed once, and a task admits
         at most MAX_RECOVERIES recoveries within its inference budget.
+
+        A block with ``reserved_receipt`` recovers a reserved call of unknown
+        outcome: that reservation stays byte-identical, still counts against
+        the inference budget, and can no longer receive a receipt.
         """
+        unknown = "reserved_receipt" in recovery
+        bound = recovery["reserved_receipt" if unknown else "invalid_receipt"]
         rkey = nonce_key(recovery["nonce"])
         call_key = recovery_call_key(invalid_key, recovery["nonce"])
         calls = f"tasks/{task_id}/calls/"
@@ -269,7 +285,7 @@ class StateBook:
                     or now >= parse_time(auth["expires_at"])):
                 raise StateError("recovery lacks durable task authority")
             if (recovery["task_id"] != task_id or recovery["authorization_digest"] != auth_digest
-                    or recovery["invalid_receipt"]["key"] != invalid_key
+                    or bound["key"] != invalid_key
                     or now < parse_time(recovery["issued_at"]) or now >= parse_time(recovery["expires_at"])
                     or parse_time(recovery["expires_at"]) > parse_time(auth["expires_at"])):
                 raise StateError("recovery authorization is not bound to this receipt or is not current")
@@ -280,12 +296,18 @@ class StateBook:
             if marker in files:
                 raise StateError("receipt already recovered")
             raw = files.get(f"{calls}{invalid_key}.json")
-            if raw is None or load_strict(raw).get("status") != "invalid":
-                raise StateError("no invalid receipt to recover")
-            if hashlib.sha256(raw).hexdigest() != recovery["invalid_receipt"]["sha256"]:
-                raise StateError("invalid receipt differs from the authorized one")
-            if load_strict(raw)["diagnostic"]["code"] != recovery["invalid_receipt"]["code"]:
-                raise StateError("invalid receipt code differs from the authorized one")
+            if unknown:
+                if raw is None or load_strict(raw) != {"status": "reserved"}:
+                    raise StateError("no reserved receipt of unknown outcome to recover")
+                if hashlib.sha256(raw).hexdigest() != bound["sha256"]:
+                    raise StateError("reserved receipt differs from the authorized one")
+            else:
+                if raw is None or load_strict(raw).get("status") != "invalid":
+                    raise StateError("no invalid receipt to recover")
+                if hashlib.sha256(raw).hexdigest() != bound["sha256"]:
+                    raise StateError("invalid receipt differs from the authorized one")
+                if load_strict(raw)["diagnostic"]["code"] != bound["code"]:
+                    raise StateError("invalid receipt code differs from the authorized one")
             if sum(name.startswith(f"tasks/{task_id}/recoveries/") for name in files) >= MAX_RECOVERIES:
                 raise StateError("task recovery budget exhausted")
             if f"{calls}{call_key}.json" in files:
@@ -293,13 +315,17 @@ class StateBook:
             if limit is not None and sum(name.startswith(calls) for name in files) >= limit:
                 raise StateError("task inference budget exhausted")
             data = {"invalid_key": invalid_key, "call_key": call_key, "recovery_digest": recovery_digest}
+            if unknown:
+                data = {"reserved_key": invalid_key, "call_key": call_key, "recovery_digest": recovery_digest,
+                        "code": bound["code"], "failed_run": recovery["failed_run"]}
             return {f"nonces/{rkey}.json": _json({"task_id": task_id, "kind": "audit-recovery",
                                                    "authorization_digest": recovery_digest,
                                                    "repository": self.repository, "at": self.clock()}),
                     marker: _json({"call_key": call_key, "recovery_digest": recovery_digest,
-                                   "invalid_receipt_sha256": recovery["invalid_receipt"]["sha256"]}),
+                                   "invalid_receipt_sha256": bound["sha256"]}),
                     f"{calls}{call_key}.json": _json({"status": "reserved"}),
-                    **self._audit_changes(files, task_id, "recovery_reserved", data)}
+                    **self._audit_changes(files, task_id,
+                                          "unknown_recovery_reserved" if unknown else "recovery_reserved", data)}
 
         self._update(build, f"factory: reserve recovery for {task_id}")
         return call_key
