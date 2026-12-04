@@ -63,9 +63,12 @@ After a successful run, record its run ID, job ID and head SHA in
 `docs/pilot/auditor-accreditation.json` with a reviewed pull request.
 
 In the private-project context, the controller accepts only that owner
-dispatch run of the engine repository on `main`. The file shipped here is a
-placeholder that never matches a real run, so the Auditor stage, and the
-`authorize` stage that checks it, stay NOT_READY until it is replaced.
+dispatch run of the engine repository on `main`. The file shipped here
+records `mimo-v2.6-pro` accredited by run 47299877448, job 144928473427, at
+head `a92c31ccb83ec23a02dbba67d27e02916faa323b`: an owner dispatch on `main`,
+attempt 1, with all four cases passed. Without a receipt that matches such a
+run, the Auditor stage, and the `authorize` stage that checks it, stay
+NOT_READY.
 
 Require all four cases to pass. The Auditor must cite the records establishing
 an authorization defect, contradictory evidence and a manipulated attestation,
