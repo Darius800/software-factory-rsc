@@ -23,6 +23,9 @@ concurrency:
 jobs:
   opencode-go:
     if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
+    # OPENCODE_API_KEY is an environment secret. auditor-accreditation requires
+    # the owner's approval, has no admin bypass and deploys only from main.
+    environment: auditor-accreditation
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:

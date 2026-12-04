@@ -50,8 +50,14 @@ The engine accredits its Auditor with `.github/workflows/factory-provider-accred
 - It uses only the synthetic records of `tests/evaluate_auditor.py`.
 - It checks quota and the exact model before inference.
 - Only the repository owner can start it, by a manual dispatch on `main`.
-- It needs the repository secret `OPENCODE_API_KEY` and consumes included
-  OpenCode Go quota. Run it only with the owner's explicit authorization.
+- Its job runs in the protected environment `auditor-accreditation`. Configure
+  that environment with the owner as required reviewer, without admin bypass,
+  and with `main` as the only deployment branch. Store `OPENCODE_API_KEY` as a
+  secret of that environment, not as a repository secret:
+  `gh secret set OPENCODE_API_KEY --repo example-owner/software-factory --env auditor-accreditation`.
+- It consumes included OpenCode Go quota. Each run waits for the owner's
+  approval in the environment. Run it only with the owner's explicit
+  authorization.
 
 After a successful run, record its run ID, job ID and head SHA in
 `docs/pilot/auditor-accreditation.json` with a reviewed pull request.
