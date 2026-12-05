@@ -33,7 +33,21 @@ SCHEMA = Obj({
         "max_minutes_per_run": (Int(1, 120), True),
         "max_runs_per_day": (Int(1, 20), True),
     }), True),
+    # v1.1.0 batch authorization: an optional closed set of tasks, each bound to
+    # its specification content without base_sha (spec_content_digest), so that
+    # a base change is revalidated rather than a scope change, and the issue
+    # that hosts the grant comment (a queue issue) when it is not each task's own.
+    "specs": (List(Obj({
+        "spec_id": (Str(pattern=r"^[A-Z]{2,6}-[0-9]{4}$"), True),
+        "content_digest": (Str(pattern=DIGEST), True),
+    }), min_items=1, max_items=100), False),
+    "issue": (Int(1), False),
 })
+
+
+def spec_content_digest(spec: dict) -> str:
+    """Digest of a specification without its base commit."""
+    return digest({key: value for key, value in spec.items() if key != "base_sha"})
 
 
 def validate_delegation(grant: Any, project: dict, *, now) -> str:
@@ -55,6 +69,12 @@ def validate_delegation(grant: Any, project: dict, *, now) -> str:
     for field in ("operations", "write_scope"):
         if len(set(grant[field])) != len(grant[field]):
             errors.append(f"{field}: duplicate entries")
+    if "specs" in grant:
+        ids = [row["spec_id"] for row in grant["specs"]]
+        if len(set(ids)) != len(ids):
+            errors.append("specs: duplicate entries")
+        if len(ids) > grant["budget"]["max_tasks"]:
+            errors.append("specs: more tasks than the batch budget")
     for scope in grant["write_scope"]:
         if not path_is_safe(scope) or scope_conflicts(scope, project["protected_paths"]):
             errors.append(f"unsafe or protected scope: {scope}")
@@ -77,6 +97,8 @@ def check_delegated_spec(grant: dict, project: dict, spec: dict, *, now,
     from factory_governance.policy import path_matches
     validate_delegation(grant, project, now=now)
     spec_hash = validate_spec(spec, project)
+    if "specs" in grant and {"spec_id": spec["spec_id"], "content_digest": spec_content_digest(spec)}             not in grant["specs"]:
+        raise GovernanceError("task outside the authorized batch", [spec["spec_id"]])
     if not operations or len(set(operations)) != len(operations) or not set(operations) <= set(grant["operations"]):
         raise GovernanceError("operations outside delegation")
     for scope in spec["scope"]["write"]:

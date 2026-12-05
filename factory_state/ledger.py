@@ -296,6 +296,127 @@ class StateBook:
 
         self._update(build, f"factory: record unknown outcome for {task_id}")
 
+    def reserve_dispatch(self, task_id: str, spec_key: str, grant_digest: str, parent_run: str,
+                         stale_after_seconds: int = 3600) -> None:
+        """Reserve the scheduler's start of one batch task, once.
+
+        Refused while any task holds the repository lock, when the task already
+        exists, or when a recent unclaimed reservation is pending. A reservation
+        that was never claimed (the dispatch did not start) may be replaced after
+        ``stale_after_seconds``.
+        """
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", spec_key)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", grant_digest)
+                or not re.fullmatch(r"[1-9][0-9]*", parent_run)):
+            raise StateError("invalid dispatch reservation")
+        path = f"scheduler/dispatched/{task_id}.json"
+
+        def build(files):
+            if "locks/active-task.json" in files:
+                raise StateError("another task is active in this repository")
+            if f"tasks/{task_id}/task.json" in files:
+                raise StateError("batch task already started")
+            existing = files.get(path)
+            if existing is not None:
+                record = load_strict(existing)
+                age = (parse_time(self.clock()) - parse_time(record["at"])).total_seconds()
+                if record["claimed"] is not None or age < stale_after_seconds:
+                    raise StateError("dispatch already reserved")
+            record = {"task_id": task_id, "spec_key": spec_key, "grant_digest": grant_digest,
+                      "parent": parent_run, "at": self.clock(), "claimed": None}
+            return {path: _json(record)}
+
+        self._update(build, f"factory: reserve dispatch of {task_id}")
+
+    def claim_dispatch(self, task_id: str, spec_key: str, grant_digest: str, run_id: str, parent_run: str) -> None:
+        """Bind a scheduler-dispatched run to its reservation as wave 1, once."""
+        path = f"scheduler/dispatched/{task_id}.json"
+        wave = f"tasks/{task_id}/continuations/1.json"
+
+        def build(files):
+            existing = files.get(path)
+            if existing is None:
+                raise StateError("no scheduler reservation for this task")
+            record = load_strict(existing)
+            if (record["spec_key"] != spec_key or record["grant_digest"] != grant_digest
+                    or record["parent"] != parent_run):
+                raise StateError("scheduler reservation differs from this dispatch")
+            if record["claimed"] is not None:
+                if record["claimed"] == run_id:
+                    return {}
+                raise StateError("continuation replay", ["dispatch already claimed by another run"])
+            claimed = {**record, "claimed": run_id}
+            return {path: _json(claimed),
+                    wave: _json({"run": run_id, "parent": parent_run, "wave": 1, "at": self.clock()})}
+
+        self._update(build, f"factory: claim dispatch of {task_id}")
+
+    def record_resume(self, task_id: str, spec_key: str, comment_id: str, next_wave: str, run_id: str) -> None:
+        """Where a waiting task resumes: read by the review-event relay, which adds no
+        authority (the engine still admits the dispatched wave against this ledger)."""
+        if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", spec_key) or not re.fullmatch(r"[1-9][0-9]*", comment_id)
+                or not re.fullmatch(r"attempt-[23]", next_wave) or not re.fullmatch(r"[1-9][0-9]*", run_id)):
+            raise StateError("invalid resume record")
+        record = {"spec_key": spec_key, "comment_id": comment_id, "next_wave": next_wave, "parent_run": run_id}
+        self._update(lambda files: {f"tasks/{task_id}/dispatch.json": _json(record)},
+                     f"factory: record resume point for {task_id}")
+
+    def resume_record(self, task_id: str) -> dict | None:
+        raw = self.store.snapshot().files.get(f"tasks/{task_id}/dispatch.json")
+        return load_strict(raw) if raw else None
+
+    def continuation_runs(self, task_id: str) -> frozenset[str]:
+        """Run IDs durably admitted as automatic continuations of this task."""
+        prefix = f"tasks/{task_id}/continuations/"
+        return frozenset(load_strict(raw)["run"] for name, raw in self.store.snapshot().files.items()
+                         if name.startswith(prefix))
+
+    def admit_continuation(self, task_id: str, wave: int, run_id: str, parent_run: str, auth: dict,
+                           max_waves: int, follow_up: frozenset[str]) -> None:
+        """Admit a github-actions[bot] run as wave `wave` of an owner-authorized task, once.
+
+        The owner's durable task authorization is the trust root. A continuation
+        adds no authority: it may only advance the next permitted wave of the
+        same task while its lock, authorization and follow-up state hold. The
+        parent must be a run already admitted for this task. Each wave admits
+        exactly one run (replays and duplicate dispatches are refused).
+        """
+        if (type(wave) is not int or not 2 <= wave <= max_waves or not re.fullmatch(r"[1-9][0-9]*", run_id)
+                or not re.fullmatch(r"[1-9][0-9]*", parent_run) or run_id == parent_run):
+            raise StateError("invalid continuation request")
+        prefix = f"tasks/{task_id}/continuations/"
+        path = f"{prefix}{wave}.json"
+        auth_digest = digest(auth)
+
+        def build(files):
+            existing = files.get(path)
+            if existing is not None:
+                record = load_strict(existing)
+                if record["run"] == run_id and record["parent"] == parent_run:
+                    return {}                                  # later stage job of the same run
+                raise StateError("continuation replay", ["wave already admitted for another run"])
+            lock = load_strict(files.get("locks/active-task.json", b"null"))
+            task = load_strict(files.get(f"tasks/{task_id}/task.json", b"null"))
+            if (not lock or lock["task_id"] != task_id or lock["authorization_digest"] != auth_digest
+                    or not task or _revoked(files, nonce_key(auth["nonce"]))
+                    or parse_time(self.clock()) >= parse_time(auth["expires_at"])):
+                raise StateError("continuation lacks durable task authority")
+            if task["state"] not in follow_up:
+                raise StateError("task state does not need a continuation", [task["state"]])
+            if any(name.startswith(prefix) and int(name[len(prefix):-5]) >= wave for name in files):
+                raise StateError("continuation wave out of order")
+            if wave > 2 and f"{prefix}{wave - 1}.json" not in files:
+                raise StateError("continuation chain is broken")
+            parents = [load_strict(raw) for name, raw in files.items()
+                       if name.startswith("runs/") and name.split("/")[-1].startswith(parent_run + "-")]
+            if not parents or any(row["task_id"] != task_id for row in parents):
+                raise StateError("continuation parent is not a run of this task")
+            record = {"run": run_id, "parent": parent_run, "wave": wave, "at": self.clock()}
+            return {path: _json(record),
+                    **self._audit_changes(files, task_id, "continuation_admitted", record)}
+
+        self._update(build, f"factory: admit continuation {wave} for {task_id}")
+
     def admitted_run_task(self, run_id: str, attempt: int) -> str | None:
         """The task a hosted run attempt was durably admitted for, if any."""
         suffix = f"/{run_id}-{attempt}.json"

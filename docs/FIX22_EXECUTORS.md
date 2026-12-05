@@ -237,8 +237,85 @@ pass by default.
 - Tests and base code come from the base and the Tester. The Developer
   cannot change them.
 
-The experimental JavaScript, TypeScript, PHP and Java oracles have no
-lineage check. They are not admitted (`ACCREDITED_TOOLCHAINS`).
+The experimental PHP and Java oracles have no lineage check. They are not
+admitted (`ACCREDITED_TOOLCHAINS`).
+
+### TypeScript/Vitest: accreditation pilot (v1.1.0)
+
+`typescript-vitest` is **not accredited** for the STRICT profile (FAST and
+STANDARD run it conventionally; see `docs/OPERATIONS.md`). A STRICT
+accreditation pilot is **disabled**: `registry.PILOT_ADMISSIONS` is empty until
+the owner authorizes one and a reviewed Core change names it, bound to one
+project, repository and specification. When enabled, the pilot is admitted
+only when all of these hold (enforced in `registered_task`):
+
+- the registry entry sets `"accreditation_pilot": true`;
+- the project ID, its repository and the specification ID equal the
+  `PILOT_ADMISSIONS` entry (the planned pilot is `SBX-0003`);
+- the binding declares `regression_include`;
+- there are no application packages (`native_packages` or `dependencies`).
+
+Every other STRICT use of the toolchain is refused with
+`NOT_READY: registered toolchain is not accredited`. The execution contract of
+the task is marked `"accreditation_pilot": true`. Admitting the toolchain for
+general use needs a later reviewed Core change with the pilot's hosted
+evidence.
+
+**Exception lineage (JS and TS acceptance).**
+- `js_lineage_error` checks every `raises` frame against the real built-in
+  error chain: `[Error, Object]` or `[X, Error, Object]`.
+- Two built-in families at once fail as `ambiguous exception lineage`.
+- Any other malformed chain is an infrastructure error.
+- Before this check, a forged frame satisfied `TypeError` and `RangeError`
+  expectations at once.
+
+**Isolated regression.** The verifier is `factory_exec/typescript_regression.py`
+plus `isolated_vitest_harness.mjs`.
+- **Read-only tree.** The regression tree (base, Tester tests, candidate) and
+  the Core-pinned Vitest 5.1.2 are installed in the sandbox's trusted area:
+  root-owned, never writable by the sandbox user, mounted read-only
+  (`Sandbox.load_trusted_tree`). A child process cannot rewrite tests, base
+  code or the framework.
+- **Core configuration.** The Core harness starts Vitest with
+  `config: false`, so no `vitest.config.*` or `vite.config.*` of the project is
+  read. Only the test files matched by `regression_include` run, in one forked
+  worker with socketpair IPC, which a child cannot reopen through `/proc`,
+  with `allowOnly: false`.
+- **Proxied candidate modules.** Every import that resolves to a
+  Developer-changed source file becomes a proxy. The decision is made by
+  resolved file, so an unchanged base module that imports the candidate also
+  gets the proxy. Each call runs the Core oracle worker in a fresh child
+  process. Only a portable value, or a built-in error rebuilt from a validated
+  lineage and its message, returns to the harness.
+- **Guard.** A Core setup file refuses direct loads (Node loader hooks) and
+  file reads of changed sources inside the test worker.
+- **Verdict.** It comes only from the single harness frame carrying a nonce
+  sent on stdin. The executed test count must reach a static count of the
+  declared `it`/`test` calls. Skips, `.only`, collection errors, a non-function
+  export or a missing frame give ERROR, never PASS.
+
+**Strict type check.**
+- The Core-pinned TypeScript 6.0.3 compiles the changed sources with a Core
+  configuration: `strict`, `erasableSyntaxOnly` and `verbatimModuleSyntax`, no
+  DOM or Node ambient types.
+- It never executes candidate code. Its errors make the regression FAIL.
+
+**Pinned Node.**
+- The TypeScript oracle, the type check and the harness run only Node
+  `v24.23.0`.
+- The supervisor installs it from the official archive, with the archive
+  SHA-256 and the binary SHA-256 both pinned
+  (`factory_exec/node_toolchain.py`), root-owned under `/opt/factory-node`.
+- Each use re-verifies the binary and its version. There is no fallback to the
+  host Node.
+
+**Interface limits (inconclusive or FAIL, never a false PASS).**
+- Changed modules may export only named functions.
+- Arguments and results must be JSON-portable.
+- Asynchronous candidates resolve before returning.
+- Thrown errors arrive as their built-in class with the message.
+- Custom error classes are not reconstructed.
+- The task may not write test framework configuration files.
 
 ## Defect, solution, file and test map
 

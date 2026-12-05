@@ -10,6 +10,8 @@ from factory_governance.policy import path_is_safe, path_matches
 from factory_governance.project import validate_project
 from factory_governance.spec import validate_spec, OWNER_EXECUTION_FIELDS
 from factory_exec import ExecError
+from factory_exec.conventional import validate_contract as validate_conventional
+from factory_exec.typescript_regression import CONFIG_NAMES, validate_include
 from factory_exec.java_dependencies import JarPin, validate_pins
 from factory_exec.java_repository import RepositoryPin, validate_repository_pins
 from factory_exec.oracle import validate_tests
@@ -48,6 +50,22 @@ TOOLCHAINS = {"python-unittest": ("python", "unittest"),
 # toolchains with hosted end-to-end pilot evidence are admitted. The others
 # remain experimental executors until a reviewed Core change accredits them.
 ACCREDITED_TOOLCHAINS = frozenset({"python-unittest"})
+# Execution profiles (v1.1.0), chosen per registry entry:
+# - "strict" (default; unchanged behaviour): only ACCREDITED_TOOLCHAINS, with the
+#   independent executors and isolated verifiers.
+# - "standard" and "fast": any known toolchain, run conventionally (the
+#   project's own install, test, type check, lint and build commands) in the OS
+#   sandbox without credentials (factory_exec.conventional). Authorization,
+#   budget, review, audit, provenance and human merge are unchanged.
+#   "fast" differs only by allowing one wave.
+EXECUTION_PROFILES = ("fast", "standard", "strict")
+MAX_WAVES = {"fast": 1, "standard": 3, "strict": 3}
+# STRICT accreditation pilots of a non-accredited toolchain. Disabled: a pilot
+# needs an explicit owner authorization and a reviewed Core change that names
+# it here, bound to the exact project, repository and specification, so that
+# reusing an identifier in another project or repository admits nothing. Shape:
+# {"typescript-vitest": {"project": "<id>", "repository": "<owner/name>", "spec_id": "SBX-0003"}}
+PILOT_ADMISSIONS: dict[str, dict] = {}
 
 
 @dataclass(frozen=True)
@@ -61,6 +79,10 @@ class RegisteredTask:
     tester: dict
     allowed_write: tuple[str, ...]
     reviewer_accreditation: dict | None
+    accreditation_pilot: bool = False
+    execution_profile: str = "strict"
+    conventional: dict | None = None
+    audit_enabled: bool = True
 
     def validate_scope(self, spec: dict) -> None:
         validate_spec(spec, self.project)
@@ -80,7 +102,11 @@ class RegisteredTask:
     def execution_contract(self) -> dict:
         return {"owner": self.owner, "installation_variable": self.installation_variable,
                 "toolchain": self.toolchain, "allowed_write": list(self.allowed_write), "tester": self.tester,
-                "reviewer_accreditation": self.reviewer_accreditation}
+                "reviewer_accreditation": self.reviewer_accreditation,
+                **({"accreditation_pilot": True} if self.accreditation_pilot else {}),
+                **({"execution_profile": self.execution_profile, "conventional": self.conventional,
+                    "auditor": self.audit_enabled}
+                   if self.execution_profile != "strict" else {})}
 
 
 def _document(name: str) -> dict:
@@ -115,16 +141,51 @@ def registered_task(project_id: str, spec_key: str) -> RegisteredTask:
     toolchain = entry["toolchain"]
     if toolchain not in TOOLCHAINS or TOOLCHAINS[toolchain][0] != project["language"]:
         raise PipelineError("registered toolchain has no independent cloud executor")
-    if toolchain not in ACCREDITED_TOOLCHAINS:
-        raise PipelineError("NOT_READY: registered toolchain is not accredited", [toolchain])
+    profile = entry.get("execution_profile", "strict")
+    if profile not in EXECUTION_PROFILES:
+        raise PipelineError("invalid execution profile")
+    pilot = entry.get("accreditation_pilot", False)
+    if type(pilot) is not bool:
+        raise PipelineError("invalid accreditation pilot flag")
+    conventional = None
+    # The Auditor (MiMo) is mandatory in STRICT, never used in FAST, and opt-in in STANDARD.
+    audit = entry.get("auditor", profile != "fast" and profile == "strict")
+    if type(audit) is not bool or (profile == "strict" and not audit) or (profile == "fast" and audit):
+        raise PipelineError("invalid Auditor setting for the execution profile")
+    if profile != "strict":
+        # FAST/STANDARD: conventional execution of any known toolchain; no
+        # accreditation, and no STRICT-only pilot or isolated-regression binding.
+        if pilot or (isinstance(binding, dict) and "regression_include" in binding):
+            raise PipelineError("STRICT pilot settings in a conventional profile")
+        try:
+            conventional = validate_conventional(entry.get("conventional"), project["language"])
+        except ExecError as exc:
+            raise PipelineError("invalid conventional execution contract") from exc
+    elif toolchain in ACCREDITED_TOOLCHAINS:
+        if pilot or "conventional" in entry:
+            raise PipelineError("accreditation pilot or conventional contract on an accredited toolchain")
+    else:
+        admission = PILOT_ADMISSIONS.get(toolchain)
+        if not (pilot and isinstance(admission, dict) and "conventional" not in entry
+                and admission.get("project") == project_id
+                and admission.get("repository") == project["repository"]
+                and admission.get("spec_id") == spec.get("spec_id")
+                and isinstance(binding, dict) and "regression_include" in binding
+                and "native_packages" not in binding and not spec.get("dependencies")):
+            raise PipelineError("NOT_READY: registered toolchain is not accredited", [toolchain])
     reviewed_java_pins(spec, binding, toolchain)
     allowed = entry["allowed_write"]
     if not isinstance(allowed, list) or not allowed or any(not path_is_safe(path) for path in allowed):
         raise PipelineError("invalid registered write scope")
     registration = RegisteredTask(project, spec, owner, installation, tuple(refs), entry["toolchain"], binding,
-                                  tuple(allowed), entry.get("reviewer_accreditation"))
+                                  tuple(allowed), entry.get("reviewer_accreditation"), pilot, profile,
+                                  conventional, audit)
     registration.validate_scope(spec)
-    validate_binding(spec, binding, project["language"])
+    fragments_dir = entry.get("status_fragments") if profile != "strict" else None
+    if "status_fragments" in entry and (profile == "strict" or not isinstance(fragments_dir, str)
+                                        or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/){1,6}", fragments_dir)):
+        raise PipelineError("invalid status fragment directory")
+    validate_binding(spec, binding, project["language"], fragments_dir)
     validate_target(project, spec)
     return registration
 
@@ -183,9 +244,9 @@ def reviewed_java_pins(spec, binding, toolchain):
     return pins
 
 
-def validate_binding(spec: dict, binding: dict, language="python") -> None:
+def validate_binding(spec: dict, binding: dict, language="python", status_fragments: str | None = None) -> None:
     """Constrain the reviewed function-oracle execution contract."""
-    if (not isinstance(binding, dict) or set(binding) - {"path", "test_module", "test_function", "boundary_inputs", "java_dependencies", "java_native", "native_packages"}
+    if (not isinstance(binding, dict) or set(binding) - {"path", "test_module", "test_function", "boundary_inputs", "java_dependencies", "java_native", "native_packages", "regression_include"}
             or not {"path", "test_module", "test_function"} <= set(binding)):
         raise PipelineError("invalid registered execution binding")
     if ("java_dependencies" in binding or "java_native" in binding) and language != "java":
@@ -212,11 +273,30 @@ def validate_binding(spec: dict, binding: dict, language="python") -> None:
             or not any(is_test_path(path) and path.endswith(extensions) and not any(c in path for c in "*?")
                        for path in writes)):
         raise PipelineError("oracle target or independent test path not in exact write scope")
-    if language != "python" and any(not path.endswith(extensions) or any(c in path for c in "*?")
-                                    or "node_modules" in path.split("/")
-                                    or any(part.startswith(".") for part in path.split("/"))
+    fragments = [path for path in writes if status_fragments and path.startswith(status_fragments)
+                 and path.endswith(".md") and "/" not in path[len(status_fragments):]]
+    if len(fragments) > 1:
+        raise PipelineError("a task writes at most one status fragment")
+    if language != "python" and any(path not in fragments and (
+                                        not path.endswith(extensions) or any(c in path for c in "*?")
+                                        or "node_modules" in path.split("/")
+                                        or any(part.startswith(".") for part in path.split("/")))
                                     for path in writes):
         raise PipelineError("non-Python task may only change explicit source and test files")
+    if language in ("javascript", "typescript") and any(CONFIG_NAMES.fullmatch(path.split("/")[-1])
+                                                        for path in writes):
+        # The Core harness ignores project configuration, and no task may write it.
+        raise PipelineError("task may not change test framework configuration")
+    if "regression_include" in binding:
+        if language != "typescript":
+            raise PipelineError("declared regression scope requires the TypeScript executor")
+        try:
+            patterns = validate_include(binding["regression_include"])
+        except ExecError as exc:
+            raise PipelineError("invalid declared regression scope") from exc
+        if any(is_test_path(path) and not any(path_matches(pattern, path) for pattern in patterns)
+               for path in writes):
+            raise PipelineError("independent test path outside the declared regression scope")
     if language == "java" and any(
             not path.startswith(("src/main/java/", "src/test/java/"))
             or (is_test_path(path) and not path.startswith("src/test/java/"))

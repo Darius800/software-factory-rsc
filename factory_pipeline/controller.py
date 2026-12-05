@@ -48,10 +48,15 @@ def advance(
         "REVIEWED": "audit",
         "AUDITED": "audit",
     }
+    fast = ctx.execution_profile == "fast"
+    if fast:
+        operations["GREEN_VERIFIED"] = "review"      # FAST: no security stage
+    if not ctx.audit_enabled:
+        operations["REVIEWED"] = "review"            # verdict right after review
     if state not in operations:
         return task
     pipeline.validate_capabilities(ctx.project, ctx.spec)
-    if state in ("REVIEWED", "AUDITED") and auditor_accredited is not True:
+    if state in ("REVIEWED", "AUDITED") and ctx.audit_enabled and auditor_accredited is not True:
         raise PipelineError("NOT_READY: Auditor accreditation required")
 
     ctx.check_budget()
@@ -77,8 +82,8 @@ def advance(
                 raise PipelineError("authorization expired during stage")
             if not ctx.authority.verify(auth).authenticated:
                 raise PipelineError("authorization withdrawn during stage")
-            if result is not None and result.state == "GO":
-                book.release(ctx.task_id, "GO")
+            if result is not None and result.state in ("GO", "READY_FOR_MERGE"):
+                book.release(ctx.task_id, result.state)
             return result, staged.log
         result, log = ctx.book.transaction(run, f"factory: finish {state} for {ctx.task_id}")
         ctx.log.extend(log)
@@ -186,12 +191,12 @@ def advance(
             raise StageFailure("developer_stage_persistence", "received", "Developer stage persistence failed") from exc
     if state == "IMPLEMENTED":
         return persist(lambda staged: pipeline.green(staged, executor))
-    if state == "GREEN_VERIFIED":
+    if state == "GREEN_VERIFIED" and not fast:
         return persist(lambda staged: pipeline.security(staged, scanner))
-    if state == "SECURITY_VERIFIED":
+    if state in ("GREEN_VERIFIED", "SECURITY_VERIFIED"):
         output = invoke(reviewer) if reviewer_is_inference else reviewer(task)
         return persist(lambda staged: pipeline.review(staged, output))
-    if state == "REVIEWED":
+    if state == "REVIEWED" and ctx.audit_enabled:
         output = invoke(auditor, auditor_recovery)
         return persist(lambda staged: pipeline.audit(staged, output))
     return persist(pipeline.verdict)

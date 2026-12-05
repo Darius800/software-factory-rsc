@@ -1,0 +1,345 @@
+# Software Factory v1.1.0 caller workflow for a PRIVATE project (OPS-02). Complete.
+#
+# Install as .github/workflows/factory.yml on the default branch AND on the
+# control ref (factory-control). Replace REPLACE_WITH_REVIEWED_FULL_SHA with
+# one reviewed engine SHA. Repository variables: FACTORY_APP_ID,
+# FACTORY_APP_INSTALLATION_ID, FACTORY_PROJECT (project id), FACTORY_QUEUE_KEY
+# (any queued spec key) and FACTORY_BATCH_COMMENT (the owner's batch grant
+# comment ID). Secrets: FACTORY_APP_PRIVATE_KEY, CLAUDE_CODE_OAUTH_TOKEN and
+# OPENCODE_API_KEY. Never use "secrets: inherit". Merging stays human.
+#
+# Hosted 24/7: work starts from events (owner dispatch, end of a wave, Codex
+# review-state comments, human merges of factory pull requests) and a cheap
+# 6-hourly scheduler fallback. Automatic dispatches use the job token
+# (github-actions[bot]) and add no authority: the engine admits each one once
+# against the durable ledger. Event relays check out nothing, receive no
+# secret and run no engine code; issue_comment, pull_request_target and
+# schedule always use this file from the default branch.
+name: Software Factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [run, cancel, schedule]
+      project:
+        type: string
+      spec_key:
+        type: string
+      comment_id:
+        type: string
+      wave:
+        type: string
+        default: attempt-1
+      parent_run:
+        type: string
+        default: ''
+  issue_comment:
+    types: [created, edited]
+  pull_request_target:
+    types: [closed]
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'software-factory-work' || format('software-factory-relay-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  # ---- event relays: no checkout, no secret, no engine code ----------------------------
+  resume-after-codex:
+    # Codex publishes its verdict as a codex-review-state comment that it edits as the review progresses.
+    if: >-
+      github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+      github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
+      github.event.comment.performed_via_github_app.slug == 'chatgpt-codex-connector' &&
+      contains(github.event.comment.body, 'codex-review-state:v1')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Dispatch the waiting wave of this task (the ledger admits it once)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number }}
+          PROJECT: ${{ vars.FACTORY_PROJECT }}
+        run: |
+          set -euo pipefail
+          branch=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq 'select(.head.repo.full_name == env.GITHUB_REPOSITORY) | .head.ref')
+          [[ "$branch" =~ ^factory/([a-z]{2,6}-[0-9]{4}-[0-9]{1,19})$ ]] || { echo "not a factory pull request"; exit 0; }
+          task=$(tr 'a-z' 'A-Z' <<<"${BASH_REMATCH[1]}")
+          record=$(gh api "repos/$GITHUB_REPOSITORY/contents/tasks/$task/dispatch.json?ref=factory-state/ledger" --jq .content 2>/dev/null | base64 -d || true)
+          [ -n "$record" ] || { echo "no resume point yet; the scheduler pass after the wave covers it"; exit 0; }
+          spec_key=$(jq -r .spec_key <<<"$record"); comment=$(jq -r .comment_id <<<"$record")
+          next=$(jq -r .next_wave <<<"$record"); parent=$(jq -r .parent_run <<<"$record")
+          [[ "$next" =~ ^attempt-[23]$ && "$spec_key" =~ ^[a-z0-9][a-z0-9-]{0,79}$ && "$comment" =~ ^[1-9][0-9]*$ && "$parent" =~ ^[1-9][0-9]*$ ]] || exit 0
+          gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+            -f operation=run -f project="$PROJECT" -f spec_key="$spec_key" -f comment_id="$comment" \
+            -f wave="$next" -f parent_run="$parent"
+
+  schedule-relay:
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.pull_request.merged &&
+       startsWith(github.event.pull_request.head.ref, 'factory/')) || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch one scheduler pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT: ${{ vars.FACTORY_PROJECT }}
+          QUEUE_KEY: ${{ vars.FACTORY_QUEUE_KEY }}
+          BATCH: ${{ vars.FACTORY_BATCH_COMMENT }}
+        run: |
+          gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+            -f operation=schedule -f project="$PROJECT" -f spec_key="$QUEUE_KEY" \
+            -f comment_id="$BATCH" -f wave= -f parent_run="$GITHUB_RUN_ID"
+
+  # ---- the factory (trusted control ref only) --------------------------------------------
+  route:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/factory-control' &&
+      (github.actor == github.repository_owner || github.actor == 'github-actions[bot]')
+    permissions:
+      contents: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-route.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      operation: ${{ inputs.operation }}
+      project: ${{ inputs.project }}
+      spec_key: ${{ inputs.spec_key }}
+      comment_id: ${{ inputs.comment_id }}
+      wave: ${{ inputs.wave }}
+      parent_run: ${{ inputs.parent_run }}
+
+  schedule:
+    needs: route
+    if: needs.route.outputs.operation == 'schedule'
+    permissions:
+      contents: write
+      actions: write
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      parent_run: ${{ inputs.parent_run }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: schedule
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  cancel:
+    needs: route
+    if: needs.route.outputs.operation == 'cancel'
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: cancel
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  # Wave 1 runs authorize, tester and red; later waves start at the developer.
+  authorize:
+    needs: route
+    if: needs.route.outputs.operation == 'run' && inputs.wave == 'attempt-1'
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      wave: ${{ inputs.wave }}
+      parent_run: ${{ inputs.parent_run }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: authorize
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  tester:
+    needs: [route, authorize]
+    if: needs.authorize.result == 'success'
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      wave: ${{ inputs.wave }}
+      parent_run: ${{ inputs.parent_run }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: tester
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      opencode: ${{ secrets.OPENCODE_API_KEY }}
+
+  red:
+    needs: [route, tester]
+    if: needs.tester.result == 'success'
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      wave: ${{ inputs.wave }}
+      parent_run: ${{ inputs.parent_run }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: red
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  developer:
+    needs: [route, red]
+    # Wave 1 continues after RED; later waves (red skipped) start here.
+    if: >-
+      !cancelled() && needs.route.outputs.operation == 'run' &&
+      (needs.red.result == 'success' || (inputs.wave != 'attempt-1' && needs.red.result == 'skipped'))
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      wave: ${{ inputs.wave }}
+      parent_run: ${{ inputs.parent_run }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: developer
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      claude: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+
+  verify:
+    needs: [route, developer]
+    if: needs.developer.result == 'success'
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      wave: ${{ inputs.wave }}
+      parent_run: ${{ inputs.parent_run }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: verify
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  conclude:
+    needs: [route, verify]
+    if: needs.verify.result == 'success'
+    permissions:
+      contents: write
+      actions: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      wave: ${{ inputs.wave }}
+      parent_run: ${{ inputs.parent_run }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: conclude
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  continue:
+    needs: [route, conclude]
+    if: needs.conclude.result == 'success' && needs.conclude.outputs.continue_waves == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Rework now, or one scheduler pass that resumes a review already finished
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.conclude.outputs.continue_mode }}
+          NEXT: ${{ needs.conclude.outputs.next_wave }}
+          PROJECT: ${{ needs.route.outputs.project }}
+          SPEC_KEY: ${{ needs.route.outputs.spec_key }}
+          COMMENT: ${{ needs.route.outputs.comment_id }}
+          QUEUE_KEY: ${{ vars.FACTORY_QUEUE_KEY }}
+          BATCH: ${{ vars.FACTORY_BATCH_COMMENT }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = now ]; then
+            gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+              -f operation=run -f project="$PROJECT" -f spec_key="$SPEC_KEY" -f comment_id="$COMMENT" \
+              -f wave="$NEXT" -f parent_run="$GITHUB_RUN_ID"
+          elif [ -n "$BATCH" ]; then
+            gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+              -f operation=schedule -f project="$PROJECT" -f spec_key="$QUEUE_KEY" \
+              -f comment_id="$BATCH" -f wave= -f parent_run="$GITHUB_RUN_ID"
+          fi
+
+  next-task:
+    needs: [route, conclude]
+    if: >-
+      needs.conclude.result == 'success' &&
+      (needs.conclude.outputs.task_state == 'READY_FOR_MERGE' || needs.conclude.outputs.task_state == 'GO')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Let the scheduler start an independent task while this one awaits merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT: ${{ vars.FACTORY_PROJECT }}
+          QUEUE_KEY: ${{ vars.FACTORY_QUEUE_KEY }}
+          BATCH: ${{ vars.FACTORY_BATCH_COMMENT }}
+        run: |
+          [ -n "$BATCH" ] || exit 0
+          gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+            -f operation=schedule -f project="$PROJECT" -f spec_key="$QUEUE_KEY" \
+            -f comment_id="$BATCH" -f wave= -f parent_run="$GITHUB_RUN_ID"

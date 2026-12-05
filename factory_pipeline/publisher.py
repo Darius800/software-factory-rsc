@@ -78,7 +78,9 @@ def publish_branch(ctx: Context, api: Any, expected_published_head: str | None) 
     branch = plan["branch"]
     if not re.fullmatch(r"factory/[a-z0-9][a-z0-9-]*", branch) or branch == target:
         raise PipelineError("invalid candidate publication branch")
-    if _head(api, target) != plan["base_sha"]:
+    # FAST/STANDARD: a moved base was already revalidated for this stage (cloud._tree
+    # drift check), and the pull request merges onto the current main.
+    if ctx.execution_profile == "strict" and _head(api, target) != plan["base_sha"]:
         raise PipelineError("base branch changed before publication")
     base = _object(api, "GET", f"git/commits/{plan['base_sha']}", 200)
     if base.get("tree", {}).get("sha") != changeset.tree_sha(ctx.base_tree):

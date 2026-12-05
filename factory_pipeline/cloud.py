@@ -25,6 +25,9 @@ from factory_exec.native_gradle import run_native_gradle
 from factory_exec.native_packages import (install_native_packages, prepare_npm_archives,
                                           prepare_composer_archives, prepare_pnpm)
 from factory_exec.oracle import run_oracle, run_polyglot_oracle
+from factory_exec import node_toolchain
+from factory_exec.typescript_regression import isolated_regression
+from factory_exec.conventional import conventional_regression
 from factory_exec.line_coverage import measure_coverage, validate_report
 from factory_exec import ExecError
 from factory_exec.node_runtime import install_node_runtime, prepare_node_runtime
@@ -42,7 +45,7 @@ from factory_pipeline.controller import advance, installation_api
 from factory_pipeline.delegated import DelegatedAdmission, DelegatedAuthority, is_tester_revocation_grant
 from factory_pipeline.intake import PUSH_REF, parse_push_command
 from factory_pipeline.providers import GO_CHAT, OpenCodeGo, claude_command, run_claude, validate_claude_init
-from factory_pipeline.registry import TOOLCHAINS, registered_task, verify_oracle_binding
+from factory_pipeline.registry import MAX_WAVES, TOOLCHAINS, registered_task, verify_oracle_binding
 from factory_pipeline.package_contract import validate_active_packages
 from factory_pipeline.reviewer import CodexReviewer, OpenCodeReviewer, validate_review
 from factory_pipeline.publisher import _head, _object, publish_branch
@@ -65,14 +68,118 @@ STAGES = {
     "auditor": {"REVIEWED"},
     "final": {"AUDITED"},
 }
-TERMINAL = {"GO", "BLOCKED", "CANCELLED"}
+TERMINAL = {"GO", "READY_FOR_MERGE", "BLOCKED", "CANCELLED"}
+# Grouped stage jobs: deterministic stages that share no provider credential
+# and keep the causal TDD order (RED is never grouped with the Developer).
+STAGE_GROUPS = {"verify": ("green", "security"), "conclude": ("review", "final")}
+GROUPS_OF_ROLE = {"green": "verify", "security": "verify", "review": "conclude"}
+# Automatic continuations are dispatched with the job token of an admitted run.
+CONTINUATION_ACTOR = "github-actions[bot]"
 
 
-def _tree(api, spec, *, require_current=True):
-    if require_current and _head(api, spec["base_branch"]) != spec["base_sha"]:
-        raise PipelineError("authorized Sandbox base changed")
+def stage_states(profile: str, audit: bool) -> dict:
+    """Durable states each stage job may advance, per execution profile."""
+    states = {stage: set(value) for stage, value in STAGES.items()}
+    if profile == "fast":
+        states.update(security=set(), review={"GREEN_VERIFIED"}, auditor=set(), final={"REVIEWED"})
+    elif not audit:
+        states.update(auditor=set(), final={"REVIEWED"})
+    return states
+
+
+_TREES: dict = {}
+# Above this many files the base tree is fetched with one git request instead of
+# one REST call per blob (installation tokens allow 5000 requests per hour).
+GIT_FETCH_THRESHOLD = 200
+GIT_REMOTE = "https://github.com/{repository}"
+
+
+def _git_tree(api, base_sha, tree_sha):
+    """Fetch the exact base commit with git and verify every blob and the tree digest."""
+    import subprocess
+    import tempfile
+    token = getattr(api, "_token", None)
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha):
+        raise PipelineError("cannot fetch the base tree")
+    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "HOME": tempfile.gettempdir()}
+    with tempfile.TemporaryDirectory() as directory:
+        def git(*args, data=None):
+            result = subprocess.run(["git", "-C", directory, *args], input=data, capture_output=True,
+                                    env=env, timeout=600)
+            if result.returncode:
+                raise PipelineError("base tree fetch failed")
+            return result.stdout
+        git("init", "-q")
+        git("-c", f"http.extraheader=AUTHORIZATION: basic {auth}", "fetch", "-q", "--depth", "1",
+            GIT_REMOTE.format(repository=api.repository), base_sha)
+        if git("rev-parse", "FETCH_HEAD^{tree}").decode().strip() != tree_sha:
+            raise PipelineError("Sandbox tree digest mismatch")
+        files, names = {}, []
+        for line in git("ls-tree", "-r", "-z", "FETCH_HEAD").split(b"\0"):
+            if not line:
+                continue
+            meta, path = line.split(b"\t", 1)
+            mode, kind, sha = meta.decode().split()
+            path = path.decode("utf-8")
+            if mode != "100644" or kind != "blob" or not path_is_safe(path):
+                raise PipelineError("unsupported Sandbox tree entry")
+            names.append((path, sha))
+        batch = git("cat-file", "--batch", data="".join(f"{sha}\n" for _, sha in names).encode())
+        offset = 0
+        for path, sha in names:
+            header_end = batch.index(b"\n", offset)
+            got, _, size = batch[offset:header_end].decode().split()
+            data = batch[header_end + 1:header_end + 1 + int(size)]
+            offset = header_end + 1 + int(size) + 1
+            if got != sha or changeset.blob_sha(data) != sha:
+                raise PipelineError("Sandbox blob digest mismatch")
+            files[path] = data
+    return files
+
+
+# FAST/STANDARD tolerate a moving main without a freeze: the task keeps its
+# authorized base only while main's new commits touch neither the task's read
+# or write scope, nor dependency manifests, lockfiles, tool configuration,
+# workflows or the factory registry. Anything else stops the task.
+DRIFT_SENSITIVE = ("**/package.json", "package.json", "**/package-lock.json", "package-lock.json",
+                   "**/pnpm-lock.yaml", "pnpm-lock.yaml", "pnpm-workspace.yaml", "**/tsconfig*.json",
+                   "tsconfig*.json", "**/*.config.*", "*.config.*", ".github/**", ".factory/**")
+
+
+def base_drift_refusals(changed, spec, project):
+    """Paths among main's new changes that the authorized base cannot ignore."""
+    from factory_governance.policy import path_matches
+    patterns = (*spec["scope"]["write"], *spec["scope"]["read"], *project.get("protected_paths", ()),
+                *DRIFT_SENSITIVE)
+    return sorted(path for path in changed if any(path_matches(pattern, path) for pattern in patterns))
+
+
+def _tree(api, spec, *, require_current=True, drift_project=None):
+    head = _head(api, spec["base_branch"]) if require_current else spec["base_sha"]
+    if head != spec["base_sha"]:
+        if drift_project is None:
+            raise PipelineError("authorized Sandbox base changed")
+        compare = _object(api, "GET", f"compare/{spec['base_sha']}...{head}", 200)
+        files = compare.get("files")
+        if (compare.get("status") != "ahead" or compare.get("merge_base_commit", {}).get("sha") != spec["base_sha"]
+                or not isinstance(files, list) or len(files) >= 300):
+            raise PipelineError("authorized base changed in a way that cannot be revalidated")
+        changed = {row.get("filename") for row in files} | {row.get("previous_filename") for row in files
+                                                            if row.get("previous_filename")}
+        refused = base_drift_refusals(changed, spec, drift_project)
+        if refused:
+            raise PipelineError("main changed paths this task depends on", refused[:20])
     tree = _object(api, "GET", f"git/commits/{spec['base_sha']}", 200)["tree"]["sha"]
+    if tree in _TREES:
+        return dict(_TREES[tree])
     entries = _object(api, "GET", f"git/trees/{tree}?recursive=1", 200)
+    if entries.get("truncated") or sum(e["type"] == "blob" for e in entries["tree"]) > GIT_FETCH_THRESHOLD:
+        files = _git_tree(api, spec["base_sha"], tree)
+        if changeset.tree_sha(files) != tree:
+            raise PipelineError("Sandbox tree digest mismatch")
+        _TREES[tree] = files
+        return dict(files)
     if entries.get("truncated"):
         raise PipelineError("Sandbox tree truncated")
     files = {}
@@ -91,7 +198,8 @@ def _tree(api, spec, *, require_current=True):
         files[path] = data
     if changeset.tree_sha(files) != tree:
         raise PipelineError("Sandbox tree digest mismatch")
-    return files
+    _TREES[tree] = files
+    return dict(files)
 
 
 def _materialize(tree, root):
@@ -159,9 +267,15 @@ def unittest_status(counts, declared):
 
 class PilotExecutor:
     def __init__(self, toolchain="python-unittest", *, java_pins=(), java_native=None, native_packages=None,
-                 java_source_scope=()):
+                 java_source_scope=(), regression_include=(), conventional=None):
         if toolchain not in TOOLCHAINS:
             raise PipelineError("unaccredited cloud executor")
+        if conventional is not None and (regression_include or native_packages is not None or java_native is not None):
+            raise PipelineError("conventional execution excludes STRICT executor contracts")
+        self.conventional = copy.deepcopy(conventional)
+        if regression_include and (toolchain != "typescript-vitest" or native_packages is not None):
+            raise PipelineError("declared regression scope requires the isolated TypeScript executor")
+        self.regression_include = tuple(regression_include)
         self.toolchain = toolchain
         self.language, self.framework = TOOLCHAINS[toolchain]
         validate_pins(java_pins)
@@ -270,6 +384,10 @@ class PilotExecutor:
                 with tempfile.TemporaryDirectory() as work:
                     _materialize(tree, Path(work))
                     box.load_workspace(Path(work))
+            if self.language == "typescript":
+                # TypeScript acceptance always runs on the pinned Node (type stripping
+                # needs 22.6+; the runner's default Node is not reviewed).
+                java_args["interpreter"] = node_toolchain.ensure()
             return (run_oracle(box, tests) if self.language == "python"
                     else run_polyglot_oracle(box, tests, call_timeout=60, **java_args))
         finally:
@@ -300,7 +418,30 @@ class PilotExecutor:
         finally:
             box.destroy()
 
+    def typescript_regression(self, tree, candidate_paths):
+        """Isolated Vitest regression plus strict type check on the pinned Node (pilot)."""
+        if candidate_paths is None:
+            raise PipelineError("NOT_READY: isolated TypeScript regression requires the candidate paths")
+        node = node_toolchain.ensure()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipts = {**{f"vitest:{key}": value for key, value in
+                           prepare_node_runtime("vitest", root / "vitest").items()},
+                        **{f"typescript:{key}": value for key, value in
+                           prepare_node_runtime("typescript", root / "typescript").items()},
+                        **node_toolchain.receipt()}
+            result = isolated_regression(Sandbox, node, tree, candidate_paths, self.regression_include,
+                                         root / "vitest" / "node_modules", root / "typescript" / "node_modules")
+        if result.get("status") in ("PASS", "FAIL"):
+            result = {**result, "dependency_hashes": receipts}
+        return result
+
     def regression(self, tree, candidate_paths=None):
+        if self.conventional is not None:
+            # FAST/STANDARD: the project's own commands in the OS sandbox, no credentials.
+            return conventional_regression(tree, self.conventional, self.language)
+        if self.regression_include:
+            return self.typescript_regression(tree, candidate_paths)
         if self.native_packages is not None:
             return self.package_regression(tree)
         if self.java_native is not None:
@@ -589,7 +730,11 @@ def _tester(ctx, task, execution, toolchain="python-unittest"):
            if language == "php" else
            "Java tasks target public static non-void methods; use JUnit Jupiter in src/test/java and only the exact approved application dependencies in the specification. "
            "Oracle arguments are portable scalars only; null is a String, booleans are boolean, integers in 32-bit range are int, "
-           "larger integers are long. " if language == "java" else "")
+           "larger integers are long. " if language == "java" else
+           "TypeScript tasks: import describe, it and expect from vitest explicitly; import the target by a relative "
+           "path with its file extension; call only exported functions with JSON values (no floats or undefined); "
+           "assert thrown errors by built-in class or message; no skips, todos or only. "
+           if language == "typescript" else "")
         + "Encode literal inputs in full. Omit explanations. Do not write implementation files.",
         contract, task, **({"tester_context": ctx} if revocation_trial else {}),
     )
@@ -679,7 +824,15 @@ def _developer(ctx, task):
                             "defaults, annotations, classes, dynamic calls or nonempty package initializers; "
                             "ordinary control flow and restricted primitive builtins/string methods are supported. "
                             "Every source body line must be honestly exercised by the independent oracle."
-                            if "coverage_contract" in ctx.spec else ""), encoding="utf-8")
+                            if "coverage_contract" in ctx.spec else "")
+                         + (" TypeScript contract: erasable syntax only (no enum, namespace or parameter "
+                            "properties); export only named functions; import local modules by relative path with "
+                            "their extension; no package or Node built-in imports; code must pass tsc --strict."
+                            if ctx.project.get("language") == "typescript" else "")
+                         + (" One implementation path is a Markdown status fragment: write it in Spanish as the "
+                            "project's AGENTS.md requires (date, task ID and revision, base SHA, modules and states, "
+                            "evidence actually observed, limits); never claim checks that did not run."
+                            if any(path.endswith(".md") for path in paths) else ""), encoding="utf-8")
         command = claude_command(cli, str(rules), "claude-sonnet-5-5", tools="")
         response = run_claude(command + ["--max-turns", "1"], work, key, prompt, timeout=300)
     files = developer_context.complete_files(_answer(_developer_result(response), key), paths, prior, key)
@@ -900,7 +1053,9 @@ def _review(ctx, api, task, *, publish=True, automatic=False):
             "PENDING", "no Codex review state yet",
         )):
             _request_review(ctx, api, task, pr["number"])
-        for _ in range(8):
+        # STRICT keeps its bounded wait. FAST and STANDARD defer at once: the Codex
+        # review event resumes the task, so no runner is billed while waiting.
+        for _ in range(8 if ctx.execution_profile == "strict" else 0):
             if verdict["status"] not in ("PENDING", "STALE"):
                 break
             time.sleep(15)
@@ -1051,11 +1206,11 @@ def _accredited(core, project):
                     and step.get("conclusion") == "success" for step in job.get("steps", [])))
 
 
-def _trusted_controller_run(source, registered, comment_id=None):
+def _trusted_controller_run(source, registered, comment_id=None, continuation_runs=frozenset()):
     """Apply the same registered ref and owner boundary to durable run provenance."""
     deployment = _project_deployment()
     if deployment is not None:
-        return _trusted_project_run(source, registered, deployment[0])
+        return _trusted_project_run(source, registered, deployment[0], continuation_runs)
     actor = source.get("actor") or {}
     trigger = source.get("triggering_actor") or {}
     branch = source.get("head_branch")
@@ -1082,9 +1237,11 @@ def _trusted_controller_run(source, registered, comment_id=None):
         return False
 
 
-def _trusted_project_run(source, registered, context: ExecutionContext):
+def _trusted_project_run(source, registered, context: ExecutionContext, continuation_runs=frozenset()):
     """OPS-02 provenance: an owner run of the private caller workflow that used
-    the engine stage workflow at exactly the pinned engine SHA."""
+    the engine stage workflow at exactly the pinned engine SHA. A
+    github-actions[bot] run qualifies only when the task's durable ledger
+    admitted it as a continuation (ledger.admit_continuation)."""
     actor = source.get("actor") or {}
     trigger = source.get("triggering_actor") or {}
     branch = source.get("head_branch")
@@ -1094,9 +1251,13 @@ def _trusted_project_run(source, registered, context: ExecutionContext):
             and str((source.get("repository") or {}).get("full_name", "")).lower() == context.repository.lower()
             and registered.project["repository"].lower() == context.repository.lower()
             and isinstance(branch, str) and f"refs/heads/{branch}" in registered.controller_refs
-            and actor.get("login") == registered.owner and actor.get("type") == "User"
-            and trigger.get("login") == registered.owner and trigger.get("type") == "User"
-            and source.get("event") in ("workflow_dispatch", "issues")
+            and ((actor.get("login") == registered.owner and actor.get("type") == "User"
+                  and trigger.get("login") == registered.owner and trigger.get("type") == "User"
+                  and source.get("event") in ("workflow_dispatch", "issues"))
+                 or (actor.get("login") == CONTINUATION_ACTOR and actor.get("type") == "Bot"
+                     and trigger.get("login") == CONTINUATION_ACTOR and trigger.get("type") == "Bot"
+                     and source.get("event") == "workflow_dispatch"
+                     and str(source.get("id")) in continuation_runs))
             and any(str(entry.get("path", "")).lower().startswith(expected)
                     and entry.get("sha") == context.engine_sha for entry in referenced))
 
@@ -1136,7 +1297,8 @@ def _prove_evidence(core, ctx, task, registered):
         if key not in run_cache:
             source = _object(core, "GET", f"actions/runs/{run_id}/attempts/{attempt}", 200)
             comment_id = ctx.task_id.rsplit("-", 1)[-1]
-            if not _trusted_controller_run(source, registered, comment_id):
+            if not _trusted_controller_run(source, registered, comment_id,
+                                           ctx.book.continuation_runs(ctx.task_id)):
                 raise PipelineError("evidence source was not the trusted controller")
             jobs = _object(core, "GET", f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", 200)
             if jobs["total_count"] != len(jobs["jobs"]):
@@ -1151,9 +1313,12 @@ def _prove_evidence(core, ctx, task, registered):
             run_cache[key] = source["head_sha"], jobs["jobs"]
         sha, jobs = run_cache[key]
         role = expected.get(run["job"])
+        # Grouped jobs (fewer runners): green+security run as "verify", review+final as "conclude".
+        group = GROUPS_OF_ROLE.get(role)
         name = producer.get("runner")
         if (sha != producer.get("core_sha") or not role or not isinstance(name, str)
-                or name not in {role, *(f"attempt-{number}-{role}" for number in range(1, 4))}):
+                or name not in {variant for runner in (role, group) if runner
+                                for variant in (runner, *(f"attempt-{n}-{runner}" for n in range(1, 4)))}):
             raise PipelineError("evidence runtime or stage does not match")
         runners = [job for job in jobs if job["name"].split(" / ")[-1] == name]
         if len(runners) != 1 or not any(
@@ -1296,7 +1461,7 @@ def _hosted_budget(core, ctx, grant):
     return admit
 
 
-def run(core, api, stage, comment_id, registered):
+def run(core, api, stage, comment_id, registered, continuation=None):
     project, spec = registered.project, registered.spec
     # OPS-02: a project credential keeps state in the project; otherwise in the Core.
     book = (project_state_book(core, project["repository"])
@@ -1307,14 +1472,20 @@ def run(core, api, stage, comment_id, registered):
     ctx = pipeline.Context(project, spec, book, task_id, {}, {"id": run_id, "attempt": attempt},
                            GitHubCommentAuthority(api, registered.owner, book),
                            clock=book.clock,
-                           core_sha=os.environ["GITHUB_SHA"], runner=os.environ["FACTORY_RUNNER"])
+                           core_sha=os.environ["GITHUB_SHA"], runner=os.environ["FACTORY_RUNNER"],
+                           execution_profile=registered.execution_profile, audit_enabled=registered.audit_enabled)
     stored = book.load_task(task_id)
     delegation = None
+    if stored is not None:
+        live = book.store.snapshot().files.get(f"tasks/{task_id}/artifacts/spec.json")
+        if live is not None:
+            spec = _live_spec(registered, load_strict(live))
+            ctx = replace(ctx, spec=spec)
     if stage == "authorize":
         if stored is None:
             pipeline.validate_capabilities(project, spec)
             _reviewer_mode(core, registered)
-            if not _accredited(core, project):
+            if registered.audit_enabled and not _accredited(core, project):
                 raise PipelineError("NOT_READY: Auditor accreditation required")
             comment = _object(api, "GET", f"issues/comments/{comment_id}", 200)
             marker = "factory-delegation/v1\n"
@@ -1322,11 +1493,25 @@ def run(core, api, stage, comment_id, registered):
             if isinstance(body, str) and body.startswith(marker):
                 delegation = DelegatedAuthority(api, registered, book, task_id, comment_id,
                                                load_strict(body[len(marker):]))
+                if "specs" in delegation.grant and registered.execution_profile != "strict":
+                    # A batch task starts from the current main: its authorization binds
+                    # the content digest (without base_sha), and the base is fixed here.
+                    spec = _live_spec(registered, {**spec, "base_sha": _head(api, spec["base_branch"])})
+                    ctx = replace(ctx, spec=spec)
+                    delegation.spec = spec
                 auth = delegation.authorization(ctx.clock())
+            elif continuation is not None:
+                raise PipelineError("a scheduler dispatch requires a batch grant")
             else:
                 auth = _authorization(api, spec, comment_id, comment=comment)
+            if continuation is not None:
+                if continuation["wave"] != 1 or not delegation.verify(auth).authenticated:
+                    raise PipelineError("scheduler dispatch lacks a current batch grant")
+                book.claim_dispatch(task_id, os.environ.get("FACTORY_SPEC_KEY", ""), digest(delegation.grant),
+                                    run_id, continuation["parent"])
             admit = _hosted_budget(core, ctx, delegation.grant if delegation else None)
-            ctx.base_tree = _tree(api, spec)
+            ctx.base_tree = _tree(api, spec, drift_project=None if registered.execution_profile == "strict"
+                                  else project)
             pipeline.validate_target(project, spec, ctx.base_tree)
             def authorize(staged):
                 stage_ctx = replace(ctx, book=staged, log=[])
@@ -1340,6 +1525,8 @@ def run(core, api, stage, comment_id, registered):
                 if delegation is not None:
                     pipeline._put_artifact(stage_ctx, "delegation.json", delegation.grant)
                 pipeline._put_artifact(stage_ctx, "execution_contract.json", registered.execution_contract())
+                if spec is not registered.spec:
+                    pipeline._put_artifact(stage_ctx, "spec.json", spec)
                 return task
 
             return book.transaction(authorize, f"factory: authorize {task_id}").state
@@ -1350,9 +1537,24 @@ def run(core, api, stage, comment_id, registered):
         return stored["state"]
 
     auth = pipeline._artifact(ctx, "authorization.json")
+    if continuation is not None and continuation["wave"] == 1:
+        # The later stage jobs of a claimed scheduler dispatch.
+        if stage == "cancel" or run_id not in book.continuation_runs(task_id):
+            raise PipelineError("scheduler run was not claimed for this task")
+    elif continuation is not None:
+        # A bot-dispatched wave: admitted once per wave, bound to its parent run,
+        # the task, its live authorization, its durable state and the wave budget.
+        if stage == "cancel":
+            raise PipelineError("continuations cannot cancel tasks")
+        profile = registered.execution_profile
+        follow_up = (orchestration.FAST_FOLLOW_UP_STATES if profile == "fast"
+                     else orchestration.FOLLOW_UP_STATES)
+        book.admit_continuation(task_id, continuation["wave"], run_id, continuation["parent"], auth,
+                                MAX_WAVES[profile], frozenset(follow_up))
     if auth["authority"]["mechanism"] == "factory-delegation/v1":
         delegation = DelegatedAuthority(api, registered, book, task_id, comment_id,
                                        pipeline._artifact(ctx, "delegation.json"))
+        delegation.spec = spec                  # the stored live-base specification, if any
         ctx.authority = delegation
     if (stage == "cancel" or parse_time(ctx.clock()) >= parse_time(auth["expires_at"])
             or book.is_revoked(auth["nonce"])):
@@ -1389,7 +1591,7 @@ def run(core, api, stage, comment_id, registered):
             return pipeline.cancel(stage_ctx, "cancelled or expired")
 
         return book.transaction(cancel, f"factory: cancel {task_id}").state
-    if stored["state"] not in STAGES[stage]:
+    if stored["state"] not in stage_states(registered.execution_profile, registered.audit_enabled)[stage]:
         return stored["state"]
     if pipeline._artifact(ctx, "execution_contract.json") != registered.execution_contract():
         raise PipelineError("registered execution contract differs from authorized task")
@@ -1398,7 +1600,7 @@ def run(core, api, stage, comment_id, registered):
     if not ctx.authority.verify(auth).authenticated:
         raise PipelineError("hosted stage lacks authenticated authority")
     admit(book)
-    ctx.base_tree = _tree(api, spec)
+    ctx.base_tree = _tree(api, spec, drift_project=None if registered.execution_profile == "strict" else project)
     mode, review_model = _reviewer_mode(core, registered) if stage in ("review", "final") else ("codex", "")
     if stage == "final":
         task = pipeline._load(ctx)
@@ -1425,15 +1627,132 @@ def run(core, api, stage, comment_id, registered):
                      executor=PilotExecutor(registered.toolchain, java_pins=registered.java_pins(),
                                             java_native=registered.java_native(),
                                             java_source_scope=(*spec["scope"]["read"], *spec["scope"]["write"]),
-                                            native_packages=registered.native_packages()),
+                                            native_packages=registered.native_packages(),
+                                            regression_include=tuple(registered.tester.get("regression_include", ())),
+                                            conventional=registered.conventional),
                      scanner=lambda base, cand: _scan(base, cand, _candidate_security_profile(spec),
                                                        java_pins=registered.java_pins(),
                                                        java_native=registered.java_native(),
                                                        native_packages=registered.native_packages()),
                      reviewer=review, reviewer_is_inference=mode == "opencode",
                      auditor=lambda task: _auditor(ctx, task),
-                     auditor_accredited=stage in ("auditor", "final") and _accredited(core, project))
+                     auditor_accredited=(stage in ("auditor", "final") and registered.audit_enabled
+                                         and _accredited(core, project)))
     return result.state if result else "NOT_READY"
+
+
+def _merged(api, repository, task_id):
+    """Whether the task's candidate pull request was merged by a human."""
+    owner = repository.split("/")[0]
+    pulls = _pull_requests(api, f"pulls?state=closed&head={owner}:factory/{task_id.lower()}&per_page=5")
+    return any(pr.get("merged_at") for pr in pulls)
+
+
+def schedule(core, api, registered, comment_id, run_id):
+    """Task Scheduler stage: start the next eligible task of the owner's batch grant.
+
+    Uses no provider credential and performs no inference. It reads the trusted
+    queue, the durable ledger and the observed merges, reserves the dispatch
+    once in the ledger, and dispatches the task run with the job token. The
+    dispatched run claims the reservation at authorization (claim_dispatch).
+    """
+    from factory_pipeline import scheduler
+    from factory_pipeline.registry import registry_directory
+    project = registered.project
+    queue = scheduler.validate_queue(load_strict((registry_directory() / "queue.json").read_bytes()))
+    if queue["grant_comment_id"] != comment_id:
+        raise PipelineError("scheduler comment differs from the queue grant")
+    book = (project_state_book(core, project["repository"])
+            if str(getattr(core, "repository", "")).lower() == project["repository"].lower()
+            else core_state_book(core, project["repository"]))
+    body = _object(api, "GET", f"issues/comments/{comment_id}", 200).get("body", "")
+    marker = "factory-delegation/v1\n"
+    if not isinstance(body, str) or not body.startswith(marker):
+        raise PipelineError("scheduler queue does not name a batch grant")
+    grant = load_strict(body[len(marker):])
+    project_id = os.environ["FACTORY_PROJECT_ID"]
+    states, scopes, tasks = {}, {}, {}
+    for row in queue["tasks"]:
+        key = row["spec_key"]
+        entry = registered_task(project_id, key)
+        if entry.project != project:
+            raise PipelineError("queued task belongs to another project")
+        task_id = f"{entry.spec['spec_id']}-{comment_id}"
+        stored = book.load_task(task_id)
+        states[key], scopes[key], tasks[key] = (stored["state"] if stored else None,
+                                                entry.spec["scope"]["write"], (entry, task_id))
+    merged = {key for key, state in states.items()
+              if state in scheduler.WAITING_MERGE and _merged(api, project["repository"], tasks[key][1])}
+    active = book.active_task()
+    decision, key = scheduler.select(queue, states, merged, scopes, active is not None)
+    print(canonical_bytes({"scheduler": decision, "task": key}).decode(), flush=True)
+    if decision == "busy":
+        return _resume_reviewed(core, api, registered, book, active, tasks, run_id)
+    if decision != "start":
+        return decision
+    entry, task_id = tasks[key]
+    authority = DelegatedAuthority(api, entry, book, task_id, comment_id, grant)
+    if not authority.verify(authority.authorization(book.clock())).authenticated:
+        print(canonical_bytes({"scheduler": "stopped", "reason": "batch grant not current"}).decode())
+        return "stopped"
+    book.reserve_dispatch(task_id, key, digest(grant), run_id)
+    ref = entry.controller_refs[0][len("refs/heads/"):]
+    status, _ = core.request("POST", f"actions/workflows/{PROJECT_CALLER_WORKFLOW.split('/')[-1]}/dispatches", {
+        "ref": ref, "inputs": {"operation": "run", "project": project_id, "spec_key": key,
+                               "comment_id": comment_id, "wave": "attempt-1", "parent_run": run_id}})
+    if status != 204:
+        raise PipelineError("scheduler dispatch failed", [f"HTTP {status}"])
+    return "started"
+
+
+def _resume_reviewed(core, api, registered, book, active, tasks, run_id):
+    """Recover a review that finished before its resume point was recorded.
+
+    When the active batch task waits for Codex and the exact-candidate review is
+    already terminal, dispatch its recorded next wave. The ledger admits each
+    wave once, so a duplicate of the review-event relay is refused, not repeated.
+    """
+    from factory_pipeline import orchestration
+    from factory_pipeline.providers import codex_review_state
+    owned = {task_id: (key, entry) for key, (entry, task_id) in tasks.items()}
+    task_id = (active or {}).get("task_id")
+    record = book.resume_record(task_id) if task_id in owned else None
+    stored = book.load_task(task_id) if record else None
+    key, entry = owned.get(task_id, (None, None))
+    follow_up = (orchestration.FAST_FOLLOW_UP_STATES if registered.execution_profile == "fast"
+                 else orchestration.FOLLOW_UP_STATES)
+    if not record or not stored or stored["state"] not in follow_up or stored["state"] == "REWORK_REQUIRED":
+        return "busy"
+    owner = registered.project["repository"].split("/")[0]
+    pulls = _pull_requests(api, f"pulls?state=open&head={owner}:factory/{task_id.lower()}&per_page=2")
+    if len(pulls) != 1 or pulls[0].get("head", {}).get("sha") != stored["candidate_sha"]:
+        return "busy"
+    verdict = codex_review_state(api, pulls[0]["number"], stored["candidate_sha"])
+    if verdict["status"] not in ("CLEAN", "FINDINGS"):
+        return "busy"
+    if record["next_wave"] in {f"attempt-{n}" for n in range(2, 4)} and             int(record["next_wave"][-1]) in {load_strict(raw).get("wave") for raw in [
+                book.store.snapshot().files.get(f"tasks/{task_id}/continuations/{record['next_wave'][-1]}.json")]
+                                            if raw}:
+        return "busy"                                   # that wave was already admitted
+    ref = entry.controller_refs[0][len("refs/heads/"):]
+    status, _ = core.request("POST", f"actions/workflows/{PROJECT_CALLER_WORKFLOW.split('/')[-1]}/dispatches", {
+        "ref": ref, "inputs": {"operation": "run", "project": os.environ["FACTORY_PROJECT_ID"], "spec_key": key,
+                               "comment_id": record["comment_id"], "wave": record["next_wave"],
+                               "parent_run": record["parent_run"]}})
+    if status != 204:
+        raise PipelineError("scheduler resume dispatch failed", [f"HTTP {status}"])
+    print(canonical_bytes({"scheduler": "resumed", "task": key, "wave": record["next_wave"]}).decode(), flush=True)
+    return "resumed"
+
+
+def _live_spec(registered, spec):
+    """The registered specification at another base: only base_sha may differ (FAST/STANDARD)."""
+    from factory_governance.delegation import spec_content_digest
+    if (registered.execution_profile == "strict" or not isinstance(spec, dict)
+            or not re.fullmatch(r"[0-9a-f]{40}", str(spec.get("base_sha")))
+            or spec_content_digest(spec) != spec_content_digest(registered.spec)):
+        raise PipelineError("stored specification differs from the registered one")
+    return spec
 
 
 def _candidate_security_profile(spec):
@@ -1448,16 +1767,31 @@ def main():
     # pinned engine reusable workflow (state then stays in that project).
     context = execution_context(os.environ, None if os.environ.get("GITHUB_REPOSITORY") == CORE_REPOSITORY
                                 else registered.project["repository"])
+    continuation = None
+    actor, trigger = os.environ.get("GITHUB_ACTOR"), os.environ.get("GITHUB_TRIGGERING_ACTOR")
+    if actor == CONTINUATION_ACTOR:
+        runner = os.environ.get("FACTORY_RUNNER", "")
+        wave = re.fullmatch(r"attempt-([2-3])-[a-z]+", runner)
+        parent = os.environ.get("FACTORY_PARENT_RUN", "")
+        if (trigger != CONTINUATION_ACTOR or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                or not re.fullmatch(r"[1-9][0-9]*", parent)
+                or not (wave or re.fullmatch(r"(attempt-1-)?[a-z]+", runner))):
+            raise PipelineError("untrusted controller invocation")
+        # Wave 1 of a bot run is a scheduler dispatch of a batch task; later waves continue a task.
+        continuation = {"wave": int(wave.group(1)) if wave else 1, "parent": parent}
     if (os.environ.get("GITHUB_REF") not in registered.controller_refs
-            or os.environ.get("GITHUB_ACTOR") != registered.owner):
+            or (continuation is None and actor != registered.owner)):
         raise PipelineError("untrusted controller invocation")
+    if os.environ.get("FACTORY_STAGE") == "schedule":
+        continuation = None                     # the scheduler adds no authority of its own
     stage = os.environ["FACTORY_STAGE"]
     comment_id = os.environ["FACTORY_PILOT_COMMENT_ID"]
-    if stage != "probe" and (stage not in {"authorize", "cancel", *STAGES}
+    if stage != "probe" and (stage not in {"authorize", "cancel", "schedule", *STAGES, *STAGE_GROUPS}
                              or not re.fullmatch(r"[1-9][0-9]*", comment_id)):
         raise PipelineError("invalid pilot stage or authorization comment ID")
     try:
-        api = installation_api(pull_requests=stage in ("review", "probe"), review_read=stage == "final",
+        api = installation_api(pull_requests=stage in ("review", "probe", "conclude", "schedule"),
+                               review_read=stage in ("final", "conclude"),
                                repository=registered.project["repository"],
                                installation_variable=registered.installation_variable)
     except PipelineError as exc:
@@ -1475,20 +1809,43 @@ def main():
             # engine repository with a separate client; state stays in the project.
             engine = GitHubAPI(token, context.engine_repository) if context.mode == "project" else core
             _DEPLOYMENT.set((context, engine))
-            state = run(core, api, stage, comment_id, registered)
+            if stage == "schedule":
+                state = schedule(core, api, registered, comment_id, os.environ["GITHUB_RUN_ID"])
+            elif stage in STAGE_GROUPS:
+                # One runner advances consecutive stages; each still checks its own state,
+                # authority, budget and evidence exactly as a separate job would.
+                for part in STAGE_GROUPS[stage]:
+                    if part == "review" and _reviewer_mode(core, registered)[0] != "codex":
+                        raise PipelineError("grouped review requires the Codex reviewer (no provider credential)")
+                    state = run(core, api, part, comment_id, registered, continuation)
+                stage = STAGE_GROUPS[stage][-1]
+            else:
+                state = run(core, api, stage, comment_id, registered, continuation)
             print("Factory stage:", state)
             if stage == "final" and state not in {
-                "GO", "REWORK_REQUIRED", "BLOCKED", "CANCELLED", "SECURITY_VERIFIED"
+                "GO", "READY_FOR_MERGE", "REWORK_REQUIRED", "BLOCKED", "CANCELLED", "SECURITY_VERIFIED",
+                "GREEN_VERIFIED"
             }:
                 raise PipelineError("final stage returned an unsupported task state", [str(state)])
             output = os.environ.get("GITHUB_OUTPUT")
             if output:
                 runner = os.environ.get("FACTORY_RUNNER", "")
-                wave = re.fullmatch(r"attempt-([1-3])-final", runner)
-                continue_waves = (orchestration.continue_waves(state, int(wave.group(1)))
-                                  if wave else False)
+                wave = re.fullmatch(r"attempt-([1-3])-(?:final|conclude)", runner)
+                continue_waves = (orchestration.continue_waves(
+                    state, int(wave.group(1)), MAX_WAVES[registered.execution_profile],
+                    registered.execution_profile) if wave else False)
+                # "now": the next wave has work at once (rework); "on_review": it waits
+                # for the exact-candidate Codex review event, with no runner waiting.
+                mode = ("" if not continue_waves else "now" if state == "REWORK_REQUIRED" else "on_review")
+                next_wave = f"attempt-{int(wave.group(1)) + 1}" if continue_waves else ""
+                if continue_waves:
+                    book = (project_state_book(core, registered.project["repository"])
+                            if context.mode == "project" else core_state_book(core, registered.project["repository"]))
+                    book.record_resume(f"{registered.spec['spec_id']}-{comment_id}", os.environ["FACTORY_SPEC_KEY"],
+                                       comment_id, next_wave, os.environ["GITHUB_RUN_ID"])
                 with open(output, "a", encoding="utf-8") as handle:
-                    handle.write(f"task_state={state}\ncontinue_waves={str(continue_waves).lower()}\n")
+                    handle.write(f"task_state={state}\ncontinue_waves={str(continue_waves).lower()}\n"
+                                 f"continue_mode={mode}\nnext_wave={next_wave}\n")
     finally:
         if os.name == "posix":
             signal.setitimer(signal.ITIMER_REAL, 0)
