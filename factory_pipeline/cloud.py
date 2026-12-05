@@ -1782,6 +1782,12 @@ def main():
     if (os.environ.get("GITHUB_REF") not in registered.controller_refs
             or (continuation is None and actor != registered.owner)):
         raise PipelineError("untrusted controller invocation")
+    # The scheduler runs only from the dedicated dispatch workflow (actions: write),
+    # and no other stage runs from it: agent stages keep a read-only Actions token.
+    from factory_pipeline.deployment import SCHEDULE_WORKFLOW
+    if context.mode == "project" and ((os.environ.get("FACTORY_STAGE") == "schedule")
+                                      != (os.environ.get("FACTORY_ENGINE_WORKFLOW") == SCHEDULE_WORKFLOW)):
+        raise PipelineError("the scheduler stage requires the dedicated scheduler workflow")
     if os.environ.get("FACTORY_STAGE") == "schedule":
         continuation = None                     # the scheduler adds no authority of its own
     stage = os.environ["FACTORY_STAGE"]

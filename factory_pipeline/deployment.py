@@ -26,7 +26,10 @@ from dataclasses import dataclass
 from factory_pipeline import PipelineError
 from factory_state.ledger import CORE_REPOSITORY
 
-ENGINE_WORKFLOWS = frozenset({".github/workflows/factory-route.yml", ".github/workflows/factory-stage.yml"})
+ENGINE_WORKFLOWS = frozenset({".github/workflows/factory-route.yml", ".github/workflows/factory-stage.yml",
+                              ".github/workflows/factory-schedule.yml"})
+# Only the scheduler workflow's job token may dispatch runs (actions: write).
+SCHEDULE_WORKFLOW = ".github/workflows/factory-schedule.yml"
 # GitHub owners have no dots; a repository name is never "." or "..".
 _REPOSITORY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}")
 _SHA = re.compile(r"[0-9a-f]{40}")

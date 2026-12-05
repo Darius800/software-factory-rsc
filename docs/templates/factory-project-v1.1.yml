@@ -124,10 +124,11 @@ jobs:
   schedule:
     needs: route
     if: needs.route.outputs.operation == 'schedule'
+    # The only factory job whose token may dispatch runs; it gets no provider credential.
     permissions:
       contents: write
       actions: write
-    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-schedule.yml@REPLACE_WITH_REVIEWED_FULL_SHA
     with:
       engine_repository: Darius800/software-factory-rsc
       engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
@@ -137,7 +138,6 @@ jobs:
       parent_run: ${{ inputs.parent_run }}
       app_id: ${{ vars.FACTORY_APP_ID }}
       installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
-      stage: schedule
     secrets:
       app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
 
