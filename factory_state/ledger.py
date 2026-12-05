@@ -319,8 +319,11 @@ class StateBook:
             existing = files.get(path)
             if existing is not None:
                 record = load_strict(existing)
-                age = (parse_time(self.clock()) - parse_time(record["at"])).total_seconds()
-                if record["claimed"] is not None or age < stale_after_seconds:
+                # A reservation that never started (unclaimed), or whose claiming run never
+                # authorized the task (no task.json, no lock), may be replaced once stale.
+                since = record.get("claimed_at") or record["at"]
+                age = (parse_time(self.clock()) - parse_time(since)).total_seconds()
+                if age < stale_after_seconds:
                     raise StateError("dispatch already reserved")
             record = {"task_id": task_id, "spec_key": spec_key, "grant_digest": grant_digest,
                       "parent": parent_run, "at": self.clock(), "claimed": None}
@@ -345,7 +348,7 @@ class StateBook:
                 if record["claimed"] == run_id:
                     return {}
                 raise StateError("continuation replay", ["dispatch already claimed by another run"])
-            claimed = {**record, "claimed": run_id}
+            claimed = {**record, "claimed": run_id, "claimed_at": self.clock()}
             return {path: _json(claimed),
                     wave: _json({"run": run_id, "parent": parent_run, "wave": 1, "at": self.clock()})}
 

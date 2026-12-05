@@ -1492,13 +1492,14 @@ def run(core, api, stage, comment_id, registered, continuation=None):
             body = comment.get("body", "")
             if isinstance(body, str) and body.startswith(marker):
                 delegation = DelegatedAuthority(api, registered, book, task_id, comment_id,
-                                               load_strict(body[len(marker):]))
+                                               load_strict(body[len(marker):]), spec=spec)
                 if "specs" in delegation.grant and registered.execution_profile != "strict":
                     # A batch task starts from the current main: its authorization binds
                     # the content digest (without base_sha), and the base is fixed here.
                     spec = _live_spec(registered, {**spec, "base_sha": _head(api, spec["base_branch"])})
                     ctx = replace(ctx, spec=spec)
-                    delegation.spec = spec
+                    delegation = DelegatedAuthority(api, registered, book, task_id, comment_id, delegation.grant,
+                                                    spec=spec)
                 auth = delegation.authorization(ctx.clock())
             elif continuation is not None:
                 raise PipelineError("a scheduler dispatch requires a batch grant")
@@ -1517,7 +1518,8 @@ def run(core, api, stage, comment_id, registered, continuation=None):
                 stage_ctx = replace(ctx, book=staged, log=[])
                 ledger = None
                 if delegation is not None:
-                    authority = DelegatedAuthority(api, registered, staged, task_id, comment_id, delegation.grant)
+                    authority = DelegatedAuthority(api, registered, staged, task_id, comment_id, delegation.grant,
+                                                   spec=spec)
                     stage_ctx.authority = authority
                     ledger = DelegatedAdmission(authority, auth)
                 task = pipeline.authorize(stage_ctx, auth, parse_time(ctx.clock()), ledger=ledger)
@@ -1553,8 +1555,7 @@ def run(core, api, stage, comment_id, registered, continuation=None):
                                 MAX_WAVES[profile], frozenset(follow_up))
     if auth["authority"]["mechanism"] == "factory-delegation/v1":
         delegation = DelegatedAuthority(api, registered, book, task_id, comment_id,
-                                       pipeline._artifact(ctx, "delegation.json"))
-        delegation.spec = spec                  # the stored live-base specification, if any
+                                       pipeline._artifact(ctx, "delegation.json"), spec=spec)
         ctx.authority = delegation
     if (stage == "cancel" or parse_time(ctx.clock()) >= parse_time(auth["expires_at"])
             or book.is_revoked(auth["nonce"])):
@@ -1691,7 +1692,7 @@ def schedule(core, api, registered, comment_id, run_id):
     if decision != "start":
         return decision
     entry, task_id = tasks[key]
-    authority = DelegatedAuthority(api, entry, book, task_id, comment_id, grant)
+    authority = DelegatedAuthority(api, entry, book, task_id, comment_id, grant, spec=entry.spec)
     if not authority.verify(authority.authorization(book.clock())).authenticated:
         print(canonical_bytes({"scheduler": "stopped", "reason": "batch grant not current"}).decode())
         return "stopped"

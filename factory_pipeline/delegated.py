@@ -17,10 +17,11 @@ def is_tester_revocation_grant(grant):
 class DelegatedAuthority:
     durable = True
 
-    def __init__(self, api, registered, book, task_id, comment_id, grant):
+    def __init__(self, api, registered, book, task_id, comment_id, grant, spec=None):
         self.api, self.registered, self.book = api, registered, book
         self.task_id, self.comment_id, self.grant = task_id, int(comment_id), grant
-        self.project, self.spec = registered.project, registered.spec
+        # The effective specification: a batch task's stored live-base spec when it has one.
+        self.project, self.spec = registered.project, spec if spec is not None else registered.spec
         # A batch grant lives on its own queue issue; a single-task grant on the spec issue.
         self.issue = grant.get("issue", self.spec["source_issue"]["number"])
 
