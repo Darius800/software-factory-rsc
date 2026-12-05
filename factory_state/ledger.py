@@ -361,6 +361,10 @@ class StateBook:
         self._update(lambda files: {f"tasks/{task_id}/dispatch.json": _json(record)},
                      f"factory: record resume point for {task_id}")
 
+    def resume_record(self, task_id: str) -> dict | None:
+        raw = self.store.snapshot().files.get(f"tasks/{task_id}/dispatch.json")
+        return load_strict(raw) if raw else None
+
     def continuation_runs(self, task_id: str) -> frozenset[str]:
         """Run IDs durably admitted as automatic continuations of this task."""
         prefix = f"tasks/{task_id}/continuations/"

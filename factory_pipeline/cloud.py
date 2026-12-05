@@ -384,7 +384,9 @@ class PilotExecutor:
                 with tempfile.TemporaryDirectory() as work:
                     _materialize(tree, Path(work))
                     box.load_workspace(Path(work))
-            if self.regression_include:
+            if self.language == "typescript":
+                # TypeScript acceptance always runs on the pinned Node (type stripping
+                # needs 22.6+; the runner's default Node is not reviewed).
                 java_args["interpreter"] = node_toolchain.ensure()
             return (run_oracle(box, tests) if self.language == "python"
                     else run_polyglot_oracle(box, tests, call_timeout=60, **java_args))
@@ -1474,6 +1476,11 @@ def run(core, api, stage, comment_id, registered, continuation=None):
                            execution_profile=registered.execution_profile, audit_enabled=registered.audit_enabled)
     stored = book.load_task(task_id)
     delegation = None
+    if stored is not None:
+        live = book.store.snapshot().files.get(f"tasks/{task_id}/artifacts/spec.json")
+        if live is not None:
+            spec = _live_spec(registered, load_strict(live))
+            ctx = replace(ctx, spec=spec)
     if stage == "authorize":
         if stored is None:
             pipeline.validate_capabilities(project, spec)
@@ -1486,6 +1493,12 @@ def run(core, api, stage, comment_id, registered, continuation=None):
             if isinstance(body, str) and body.startswith(marker):
                 delegation = DelegatedAuthority(api, registered, book, task_id, comment_id,
                                                load_strict(body[len(marker):]))
+                if "specs" in delegation.grant and registered.execution_profile != "strict":
+                    # A batch task starts from the current main: its authorization binds
+                    # the content digest (without base_sha), and the base is fixed here.
+                    spec = _live_spec(registered, {**spec, "base_sha": _head(api, spec["base_branch"])})
+                    ctx = replace(ctx, spec=spec)
+                    delegation.spec = spec
                 auth = delegation.authorization(ctx.clock())
             elif continuation is not None:
                 raise PipelineError("a scheduler dispatch requires a batch grant")
@@ -1512,6 +1525,8 @@ def run(core, api, stage, comment_id, registered, continuation=None):
                 if delegation is not None:
                     pipeline._put_artifact(stage_ctx, "delegation.json", delegation.grant)
                 pipeline._put_artifact(stage_ctx, "execution_contract.json", registered.execution_contract())
+                if spec is not registered.spec:
+                    pipeline._put_artifact(stage_ctx, "spec.json", spec)
                 return task
 
             return book.transaction(authorize, f"factory: authorize {task_id}").state
@@ -1539,6 +1554,7 @@ def run(core, api, stage, comment_id, registered, continuation=None):
     if auth["authority"]["mechanism"] == "factory-delegation/v1":
         delegation = DelegatedAuthority(api, registered, book, task_id, comment_id,
                                        pipeline._artifact(ctx, "delegation.json"))
+        delegation.spec = spec                  # the stored live-base specification, if any
         ctx.authority = delegation
     if (stage == "cancel" or parse_time(ctx.clock()) >= parse_time(auth["expires_at"])
             or book.is_revoked(auth["nonce"])):
@@ -1667,8 +1683,11 @@ def schedule(core, api, registered, comment_id, run_id):
                                                 entry.spec["scope"]["write"], (entry, task_id))
     merged = {key for key, state in states.items()
               if state in scheduler.WAITING_MERGE and _merged(api, project["repository"], tasks[key][1])}
-    decision, key = scheduler.select(queue, states, merged, scopes, book.active_task() is not None)
+    active = book.active_task()
+    decision, key = scheduler.select(queue, states, merged, scopes, active is not None)
     print(canonical_bytes({"scheduler": decision, "task": key}).decode(), flush=True)
+    if decision == "busy":
+        return _resume_reviewed(core, api, registered, book, active, tasks, run_id)
     if decision != "start":
         return decision
     entry, task_id = tasks[key]
@@ -1684,6 +1703,56 @@ def schedule(core, api, registered, comment_id, run_id):
     if status != 204:
         raise PipelineError("scheduler dispatch failed", [f"HTTP {status}"])
     return "started"
+
+
+def _resume_reviewed(core, api, registered, book, active, tasks, run_id):
+    """Recover a review that finished before its resume point was recorded.
+
+    When the active batch task waits for Codex and the exact-candidate review is
+    already terminal, dispatch its recorded next wave. The ledger admits each
+    wave once, so a duplicate of the review-event relay is refused, not repeated.
+    """
+    from factory_pipeline import orchestration
+    from factory_pipeline.providers import codex_review_state
+    owned = {task_id: (key, entry) for key, (entry, task_id) in tasks.items()}
+    task_id = (active or {}).get("task_id")
+    record = book.resume_record(task_id) if task_id in owned else None
+    stored = book.load_task(task_id) if record else None
+    key, entry = owned.get(task_id, (None, None))
+    follow_up = (orchestration.FAST_FOLLOW_UP_STATES if registered.execution_profile == "fast"
+                 else orchestration.FOLLOW_UP_STATES)
+    if not record or not stored or stored["state"] not in follow_up or stored["state"] == "REWORK_REQUIRED":
+        return "busy"
+    owner = registered.project["repository"].split("/")[0]
+    pulls = _pull_requests(api, f"pulls?state=open&head={owner}:factory/{task_id.lower()}&per_page=2")
+    if len(pulls) != 1 or pulls[0].get("head", {}).get("sha") != stored["candidate_sha"]:
+        return "busy"
+    verdict = codex_review_state(api, pulls[0]["number"], stored["candidate_sha"])
+    if verdict["status"] not in ("CLEAN", "FINDINGS"):
+        return "busy"
+    if record["next_wave"] in {f"attempt-{n}" for n in range(2, 4)} and             int(record["next_wave"][-1]) in {load_strict(raw).get("wave") for raw in [
+                book.store.snapshot().files.get(f"tasks/{task_id}/continuations/{record['next_wave'][-1]}.json")]
+                                            if raw}:
+        return "busy"                                   # that wave was already admitted
+    ref = entry.controller_refs[0][len("refs/heads/"):]
+    status, _ = core.request("POST", f"actions/workflows/{PROJECT_CALLER_WORKFLOW.split('/')[-1]}/dispatches", {
+        "ref": ref, "inputs": {"operation": "run", "project": os.environ["FACTORY_PROJECT_ID"], "spec_key": key,
+                               "comment_id": record["comment_id"], "wave": record["next_wave"],
+                               "parent_run": record["parent_run"]}})
+    if status != 204:
+        raise PipelineError("scheduler resume dispatch failed", [f"HTTP {status}"])
+    print(canonical_bytes({"scheduler": "resumed", "task": key, "wave": record["next_wave"]}).decode(), flush=True)
+    return "resumed"
+
+
+def _live_spec(registered, spec):
+    """The registered specification at another base: only base_sha may differ (FAST/STANDARD)."""
+    from factory_governance.delegation import spec_content_digest
+    if (registered.execution_profile == "strict" or not isinstance(spec, dict)
+            or not re.fullmatch(r"[0-9a-f]{40}", str(spec.get("base_sha")))
+            or spec_content_digest(spec) != spec_content_digest(registered.spec)):
+        raise PipelineError("stored specification differs from the registered one")
+    return spec
 
 
 def _candidate_security_profile(spec):
@@ -1721,7 +1790,7 @@ def main():
                              or not re.fullmatch(r"[1-9][0-9]*", comment_id)):
         raise PipelineError("invalid pilot stage or authorization comment ID")
     try:
-        api = installation_api(pull_requests=stage in ("review", "probe", "conclude"),
+        api = installation_api(pull_requests=stage in ("review", "probe", "conclude", "schedule"),
                                review_read=stage in ("final", "conclude"),
                                repository=registered.project["repository"],
                                installation_variable=registered.installation_variable)

@@ -165,3 +165,52 @@ class BatchGrantTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveBaseAndResumeTests(unittest.TestCase):
+    def registered(self, profile="standard"):
+        from types import SimpleNamespace
+        spec = {"spec_id": "SBX-0003", "base_sha": "a" * 40, "title": "t"}
+        return SimpleNamespace(execution_profile=profile, spec=spec, controller_refs=("refs/heads/factory-control",),
+                               project={"repository": "o/p"})
+
+    def test_live_spec_may_only_change_the_base(self):
+        from factory_pipeline.cloud import _live_spec
+        reg = self.registered()
+        self.assertEqual(_live_spec(reg, {**reg.spec, "base_sha": "b" * 40})["base_sha"], "b" * 40)
+        for bad in ({**reg.spec, "title": "x"}, {**reg.spec, "base_sha": "nope"}, None):
+            with self.subTest(bad=bad), self.assertRaises(PipelineError):
+                _live_spec(reg, bad)
+        with self.assertRaises(PipelineError):
+            _live_spec(self.registered("strict"), {**reg.spec, "base_sha": "b" * 40})
+
+    def resume(self, verdict="CLEAN", state="SECURITY_VERIFIED", head="c" * 40, admitted=False):
+        from unittest import mock
+        from types import SimpleNamespace
+        from factory_pipeline import cloud
+        reg = self.registered()
+        files = {}
+        if admitted:
+            files["tasks/SBX-0003-900/continuations/2.json"] = b'{"wave":2}'
+        book = SimpleNamespace(
+            resume_record=lambda t: {"spec_key": "a", "comment_id": "900", "next_wave": "attempt-2", "parent_run": "50"},
+            load_task=lambda t: {"state": state, "candidate_sha": "c" * 40},
+            store=SimpleNamespace(snapshot=lambda: SimpleNamespace(files=files)))
+        sent = []
+        core = SimpleNamespace(request=lambda m, p, b=None: sent.append(b) or (204, None))
+        with mock.patch.object(cloud, "_pull_requests", return_value=[{"number": 7, "head": {"sha": head}}]), \
+                mock.patch("factory_pipeline.providers.codex_review_state", return_value={"status": verdict}), \
+                mock.patch.dict("os.environ", {"FACTORY_PROJECT_ID": "sandbox"}):
+            result = cloud._resume_reviewed(core, None, reg, book, {"task_id": "SBX-0003-900"},
+                                            {"a": (reg, "SBX-0003-900")}, "60")
+        return result, sent
+
+    def test_a_finished_review_resumes_the_recorded_wave_once(self):
+        result, sent = self.resume()
+        self.assertEqual(result, "resumed")
+        self.assertEqual(sent[0]["inputs"]["wave"], "attempt-2")
+        self.assertEqual(sent[0]["inputs"]["parent_run"], "50")
+        for change in ({"verdict": "PENDING"}, {"verdict": "STALE"}, {"state": "REWORK_REQUIRED"},
+                       {"state": "AUTHORIZED"}, {"head": "d" * 40}, {"admitted": True}):
+            with self.subTest(change=change):
+                self.assertEqual(self.resume(**change), ("busy", []))
