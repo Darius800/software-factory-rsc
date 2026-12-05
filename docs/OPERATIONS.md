@@ -159,6 +159,22 @@ budgets, expiry (up to 30 days) and revocation.
 
 ### Task Scheduler
 
+The scheduler pass runs in its own reusable workflow,
+`.github/workflows/factory-schedule.yml`. It is the only engine job whose
+token has `actions: write`, which it needs to dispatch runs. It receives no
+provider credential and runs no agent.
+
+`factory-stage.yml` keeps `actions: read`. The engine refuses the
+`schedule` stage from any other workflow, and refuses every other stage from
+the scheduler workflow.
+
+The other jobs that dispatch runs are the caller's shell relays (`continue`,
+`next-task`, `schedule-relay`, `resume-after-codex`). They check out nothing
+and receive no secret.
+
+An unclaimed dispatch reservation, left when a dispatch failed, is replaced
+by a later scheduler pass after one hour.
+
 The queue is `.factory/queue.json` on the control ref, with priorities and
 dependencies. The `schedule` stage uses no provider credential.
 

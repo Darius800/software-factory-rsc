@@ -64,3 +64,50 @@ class CallerTemplateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ENGINE = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+
+
+class DispatchPermissionTests(unittest.TestCase):
+    """Only the scheduler and the shell relays may dispatch runs (actions: write); no agent stage can."""
+
+    def test_only_dispatchers_hold_actions_write(self):
+        text = TEMPLATE.read_text(encoding="utf-8")
+        found = {name for name, block in jobs(text).items() if "actions: write" in block}
+        self.assertEqual(found, {"resume-after-codex", "schedule-relay", "schedule", "continue", "next-task"})
+        self.assertIn("factory-schedule.yml@", jobs(text)["schedule"])
+        for name in ("authorize", "tester", "red", "developer", "verify", "conclude", "cancel"):
+            with self.subTest(job=name):
+                self.assertIn("factory-stage.yml@", jobs(text)[name])
+                self.assertIn("actions: read", jobs(text)[name])
+
+    def test_engine_workflows_match_the_split(self):
+        stage = (ENGINE / "factory-stage.yml").read_text(encoding="utf-8")
+        schedule = (ENGINE / "factory-schedule.yml").read_text(encoding="utf-8")
+        self.assertIn("      actions: read\n", stage)
+        self.assertNotIn("actions: write", stage)
+        self.assertIn("      actions: write\n", schedule)
+        for credential in ("opencode", "claude", "OPENCODE_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+            self.assertNotIn(credential, schedule)
+        self.assertIn("FACTORY_STAGE: schedule", schedule)
+        self.assertIn("FACTORY_ENGINE_WORKFLOW: .github/workflows/factory-schedule.yml", schedule)
+
+    def test_scheduler_stage_and_dispatch_workflow_are_bound(self):
+        import os
+        from unittest import mock
+        from factory_pipeline import PipelineError, cloud
+        base = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "example-owner/factory-sandbox",
+                "FACTORY_ENGINE_REPOSITORY": "example-owner/engine", "FACTORY_ENGINE_SHA": "e" * 40,
+                "GITHUB_REF": "refs/heads/main", "GITHUB_ACTOR": "example-owner", "FACTORY_PILOT_COMMENT_ID": "501",
+                "GITHUB_SHA": "a" * 40, "FACTORY_RUNNER": "schedule"}
+        cases = ((".github/workflows/factory-stage.yml", "schedule", "dedicated scheduler workflow"),
+                 (".github/workflows/factory-schedule.yml", "developer", "dedicated scheduler workflow"),
+                 (".github/workflows/factory-schedule.yml", "schedule", "reached credentials"),
+                 (".github/workflows/factory-stage.yml", "developer", "reached credentials"))
+        for workflow, stage, outcome in cases:
+            env = {**base, "FACTORY_ENGINE_WORKFLOW": workflow, "FACTORY_STAGE": stage}
+            with self.subTest(workflow=workflow, stage=stage), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(cloud, "installation_api", side_effect=RuntimeError("reached credentials")), \
+                    self.assertRaisesRegex((PipelineError, RuntimeError), outcome):
+                cloud.main()
