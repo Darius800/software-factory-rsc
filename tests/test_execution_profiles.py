@@ -421,6 +421,25 @@ TS_TEST = b"import { expect, it } from 'vitest';\nimport { slug } from './slug';
           b"it('slugs', () => { expect(slug(' A b ')).toBe('a-b'); });\n"
 
 
+class SandboxNodeEnvTests(unittest.TestCase):
+    """Pinned-Node sandbox runs disable V8's WebAssembly trap handler (hosted pilot defect:
+    Vite's es-module-lexer could not reserve Wasm memory under RLIMIT_AS)."""
+
+    def script(self, prefix):
+        from factory_exec.sandbox import Sandbox
+        box = Sandbox.__new__(Sandbox)
+        box.path_prefix, box.hide, box.trusted = prefix, [], Path("/srv/factory/x/trusted")
+        box.uid, box.gid, box.home = 1001, 1001, Path("/srv/factory/x/home")
+        return " ".join(box._script(["/opt/node/bin/npx", "vitest"], Path("/srv/factory/x/work"), False))
+
+    def test_node_options_only_with_the_pinned_node(self):
+        pinned = self.script("/opt/factory-node/v24.23.0/bin")
+        self.assertIn("NODE_OPTIONS=--disable-wasm-trap-handler MALLOC_ARENA_MAX=2", pinned)
+        self.assertIn("--as=6442450944", pinned)                      # the address-space limit is unchanged
+        self.assertNotIn("NODE_OPTIONS", self.script(None))
+        self.assertNotIn("MALLOC_ARENA_MAX", self.script(None))
+
+
 class HostedConventionalTests(unittest.TestCase):
     """Real OS sandbox, pinned Node and npm, network only for the install step."""
 
@@ -441,6 +460,25 @@ class HostedConventionalTests(unittest.TestCase):
         self.assertEqual(result["status"], "PASS", result)
         self.assertEqual([s["purpose"] for s in result["steps"]], ["prepare", "test", "typecheck", "build"])
         self.assertEqual(result["network"], "prepare-only")
+
+    def test_pilot_shape_subproject_with_lockfile_and_ts_extension_imports(self):
+        """The hosted pilot layout: npm ci in a subproject, ESM, tests importing './slug.ts'."""
+        lock = (Path(__file__).resolve().parent / "fixtures" / "ts-pilot-package-lock.json").read_bytes()
+        package = (b'{"name":"ts-pilot","version":"0.1.0","private":true,"type":"module",'
+                   b'"scripts":{"test":"vitest run","build":"tsc --noEmit -p ."},'
+                   b'"devDependencies":{"typescript":"6.0.3","vitest":"5.1.2"}}\n')
+        tsconfig = (b'{"compilerOptions":{"strict":true,"noEmit":true,"target":"es2023","lib":["es2023"],'
+                    b'"module":"esnext","moduleResolution":"bundler","allowImportingTsExtensions":true,'
+                    b'"erasableSyntaxOnly":true,"verbatimModuleSyntax":true,"skipLibCheck":true,"types":[]},'
+                    b'"include":["src"]}\n')
+        test = (b"import { describe, expect, it } from 'vitest';\nimport { slug } from './slug.ts';\n"
+                b"describe('slug', () => { it('slugs', () => { expect(slug(' A b ')).toBe('a-b'); }); });\n")
+        tree = {"README.md": b"pilot\n", "ts-pilot/package.json": package, "ts-pilot/package-lock.json": lock,
+                "ts-pilot/tsconfig.json": tsconfig, "ts-pilot/src/slug.ts": SOURCE, "ts-pilot/src/slug.test.ts": test}
+        result = conventional_regression(tree, {"root": "ts-pilot", "purposes": ["test", "typecheck", "build"]},
+                                         "typescript")
+        self.assertEqual(result["status"], "PASS", result)
+        self.assertEqual(result["counts"]["pass"], 1)
 
     def test_type_errors_and_wrong_behaviour_fail(self):
         typed = SOURCE.replace(b"return value", b"const n: number = 'x'; return value")
