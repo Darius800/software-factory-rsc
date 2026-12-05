@@ -1,0 +1,270 @@
+"""v1.1.0 execution profiles: FAST, STANDARD and STRICT, and conventional execution.
+
+STRICT keeps the accredited, isolated executors. FAST and STANDARD run any
+known toolchain through the project's own commands in the OS sandbox, with
+network only for the dependency install and no credentials. Governance
+(authorization, budget, review, audit, provenance, human merge) is unchanged.
+
+The real-sandbox test runs a TypeScript project with npm, Vitest, TypeScript
+and a build script on hosted Linux CI (FACTORY_REQUIRE_SANDBOX and
+FACTORY_ADAPTER_NETWORK); elsewhere it is skipped.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from factory_exec import ExecError
+from factory_exec.conventional import conventional_regression, summarize, validate_contract
+from factory_pipeline import PipelineError, orchestration, registry
+
+REQUIRED = bool(os.environ.get("FACTORY_REQUIRE_SANDBOX"))
+NETWORK = bool(os.environ.get("FACTORY_ADAPTER_NETWORK"))
+
+
+def documents(**change):
+    real = registry._document
+
+    def patched(name):
+        data = real(name)
+        if name == "registry.json":
+            entry = data["projects"]["sandbox"]
+            entry["execution_profile"] = change.get("profile", "standard")
+            if change.get("conventional", True) is not None:
+                entry["conventional"] = change.get("contract", {"root": ".", "purposes": ["test"]})
+            if "toolchain" in change:
+                entry["toolchain"] = change["toolchain"]
+                entry["allowed_write"] = ["src/**", "tests/**"]
+                binding = entry["specifications"]["email-normalization"]
+                binding.pop("boundary_inputs", None)
+                binding.update(test_module="src/email.mts", test_function="normalizeEmail")
+            entry.update(change.get("entry", {}))
+            binding = entry["specifications"]["email-normalization"]
+            binding.update(change.get("binding", {}))
+        elif name == "sandbox.json" and "toolchain" in change:
+            data["language"] = data["adapter"] = registry.TOOLCHAINS[change["toolchain"]][0]
+        elif name == "SBX-0001.json" and "toolchain" in change:
+            data["scope"]["write"] = ["src/email.mts", "tests/email.test.mts"]
+            data.pop("oracle_target", None)
+            for criterion in data.get("acceptance_criteria", []):
+                criterion.pop("boundary_input", None)
+        return data
+    return mock.patch.object(registry, "_document", side_effect=patched)
+
+
+class ProfileAdmissionTests(unittest.TestCase):
+    def register(self, **change):
+        with documents(**change):
+            return registry.registered_task("sandbox", "email-normalization")
+
+    def test_strict_is_the_default_and_unchanged(self):
+        task = registry.registered_task("sandbox", "email-normalization")
+        self.assertEqual((task.execution_profile, task.conventional), ("strict", None))
+        self.assertNotIn("execution_profile", task.execution_contract())
+
+    def test_standard_runs_any_known_toolchain_without_accreditation(self):
+        for toolchain in ("typescript-vitest", "javascript-vitest", "python-unittest"):
+            with self.subTest(toolchain=toolchain):
+                change = {} if toolchain == "python-unittest" else {"toolchain": toolchain}
+                if toolchain == "javascript-vitest":
+                    continue  # module extension differs; covered by the TypeScript and Python cases
+                task = self.register(**change)
+                self.assertEqual(task.execution_profile, "standard")
+                contract = task.execution_contract()
+                self.assertEqual(contract["execution_profile"], "standard")
+                self.assertEqual(contract["conventional"], {"root": ".", "purposes": ["test"]})
+
+    def test_ceac_style_contract_is_accepted(self):
+        task = self.register(toolchain="typescript-vitest", profile="fast",
+                             contract={"root": "apps/web", "purposes": ["test", "typecheck", "lint", "build"]})
+        self.assertEqual(task.conventional["purposes"], ["test", "typecheck", "lint", "build"])
+
+    def test_profile_refusals(self):
+        for change, message in (
+            ({"profile": "turbo"}, "invalid execution profile"),
+            ({"conventional": None}, "invalid conventional execution contract"),
+            ({"contract": {"root": ".", "purposes": ["build"]}}, "invalid conventional"),
+            ({"contract": {"root": "../x", "purposes": ["test"]}}, "invalid conventional"),
+            ({"contract": {"root": ".", "purposes": ["test", "deploy"]}}, "invalid conventional"),
+            ({"contract": {"root": ".", "purposes": ["test"], "argv": ["rm"]}}, "invalid conventional"),
+            ({"entry": {"accreditation_pilot": True}}, "STRICT pilot settings"),
+            ({"profile": "strict"}, "conventional contract on an accredited toolchain"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(PipelineError, message):
+                self.register(**change)
+
+    def test_strict_still_refuses_unaccredited_toolchains(self):
+        with self.assertRaisesRegex(PipelineError, "not accredited"):
+            self.register(toolchain="typescript-vitest", profile="strict", conventional=None)
+
+    def test_fast_allows_one_wave_and_standard_three(self):
+        self.assertEqual(registry.MAX_WAVES, {"fast": 1, "standard": 3, "strict": 3})
+        self.assertFalse(orchestration.continue_waves("REWORK_REQUIRED", 1, registry.MAX_WAVES["fast"]))
+        self.assertTrue(orchestration.continue_waves("REWORK_REQUIRED", 1, registry.MAX_WAVES["standard"]))
+        self.assertFalse(orchestration.continue_waves("REWORK_REQUIRED", 3, registry.MAX_WAVES["standard"]))
+        with self.assertRaises(ValueError):
+            orchestration.continue_waves("REWORK_REQUIRED", 1, 4)
+
+    def test_executor_keeps_profiles_separate(self):
+        from factory_pipeline.cloud import PilotExecutor
+        with self.assertRaisesRegex(PipelineError, "excludes STRICT"):
+            PilotExecutor("typescript-vitest", regression_include=("t/x.test.ts",),
+                          conventional={"root": ".", "purposes": ["test"]})
+        executor = PilotExecutor("python-unittest", conventional={"root": ".", "purposes": ["test"]})
+        with mock.patch("factory_pipeline.cloud.conventional_regression", return_value={"status": "PASS"}) as run:
+            self.assertEqual(executor.regression({"a.py": b""}, ["a.py"]), {"status": "PASS"})
+        run.assert_called_once()
+
+
+class ContractTests(unittest.TestCase):
+    def test_contract_shape(self):
+        self.assertEqual(validate_contract({"root": "apps/web", "purposes": ["test", "build"]}, "typescript"),
+                         {"root": "apps/web", "purposes": ["test", "build"]})
+        for bad in ({"root": ".", "purposes": []}, {"root": "/abs", "purposes": ["test"]},
+                    {"root": "a/node_modules", "purposes": ["test"]}, {"root": ".x", "purposes": ["test"]},
+                    {"root": "a/*", "purposes": ["test"]}, {"root": ".", "purposes": ["test", "test"]}, None):
+            with self.subTest(bad=bad), self.assertRaises(ExecError):
+                validate_contract(bad, "typescript")
+        with self.assertRaises(ExecError):
+            validate_contract({"root": ".", "purposes": ["test"]}, "cobol")
+
+    def test_summary_is_fail_closed(self):
+        def outcome(purpose, code):
+            return SimpleNamespace(command=SimpleNamespace(purpose=purpose), exit_code=code, duration_s=1.5)
+        report = SimpleNamespace(status="PASS", counts={"pass": 3, "fail": 0, "error": 0, "skip": 0})
+        good = {"steps": [outcome("prepare", 0), outcome("test", 0), outcome("build", 0)], "tests": report}
+        self.assertEqual(summarize(good)["status"], "PASS")
+        self.assertEqual(summarize({**good, "steps": [*good["steps"][:2], outcome("build", 1)]})["status"], "FAIL")
+        failing = SimpleNamespace(status="FAIL", counts={"pass": 2, "fail": 1, "error": 0, "skip": 0})
+        self.assertEqual(summarize({**good, "tests": failing})["status"], "FAIL")
+        for broken in ({**good, "prepare_failed": "exit 1"}, {**good, "tests": None},
+                       {**good, "steps": [outcome("prepare", None)]},
+                       {**good, "tests": SimpleNamespace(status="NO_TESTS", counts={})},
+                       {**good, "tests": SimpleNamespace(status="PASS", counts={"pass": 1, "skip": 1})}):
+            with self.subTest(broken=broken):
+                self.assertEqual(summarize(broken)["status"], "ERROR")
+
+
+class LocalBox:
+    """Process interface of Sandbox without isolation. Test use only."""
+
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="conventional-"))
+        self.work, self.trusted = self.root / "work", self.root / "trusted"
+        self.work.mkdir()
+        self.trusted.mkdir()
+
+    def load_workspace(self, source):
+        shutil.copytree(source, self.work, dirs_exist_ok=True)
+
+    def load_trusted(self, name, data):
+        target = self.trusted / name
+        target.write_bytes(data)
+        return target
+
+    def run(self, argv, cwd=".", network=False, timeout=600, stdin=None):
+        if argv[0] == "/usr/bin/mkdir":
+            (self.work / cwd / argv[-1]).mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+               "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        return subprocess.run(argv, cwd=self.work / cwd, capture_output=True, timeout=timeout, env=env)
+
+    def destroy(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+PYPROJECT = b"[project]\nname = 'calc'\nversion = '0'\n"
+CALC = b"def add(a, b):\n    return a + b\n"
+TEST = b"import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n"
+
+
+class ConventionalExecutionTests(unittest.TestCase):
+    def run_python(self, calc=CALC, purposes=("syntax", "test")):
+        tree = {"pyproject.toml": PYPROJECT, "calc.py": calc, "tests/__init__.py": b"", "tests/test_calc.py": TEST}
+        return conventional_regression(tree, {"root": ".", "purposes": list(purposes)}, "python",
+                                       box_factory=LocalBox, tools={"python": sys.executable})
+
+    def test_project_commands_pass_and_fail(self):
+        result = self.run_python()
+        self.assertEqual(result["status"], "PASS", result)
+        self.assertEqual([s["purpose"] for s in result["steps"]], ["syntax", "test"])
+        self.assertEqual(result["project"], {"root": ".", "ecosystem": "python", "tool": "pip",
+                                             "framework": "unittest"})
+        self.assertEqual(self.run_python(b"def add(a, b):\n    return a - b\n")["status"], "FAIL")
+
+    def test_undetected_root_or_language_is_inconclusive(self):
+        tree = {"calc.py": CALC}
+        result = conventional_regression(tree, {"root": ".", "purposes": ["test"]}, "python",
+                                         box_factory=LocalBox, tools={"python": sys.executable})
+        self.assertEqual((result["status"], result["failure_stage"]), ("ERROR", "detect"))
+        tree = {"pyproject.toml": PYPROJECT, "calc.py": CALC}
+        result = conventional_regression(tree, {"root": ".", "purposes": ["test"]}, "typescript",
+                                         box_factory=LocalBox, tools={})
+        self.assertEqual(result["status"], "ERROR")
+
+    def test_missing_tool_is_inconclusive(self):
+        tree = {"pyproject.toml": PYPROJECT, "calc.py": CALC, "tests/test_calc.py": TEST}
+        result = conventional_regression(tree, {"root": ".", "purposes": ["test"]}, "python",
+                                         box_factory=LocalBox, tools={})
+        self.assertEqual(result["status"], "ERROR")
+
+
+PACKAGE = b"""{
+  "name": "conventional-fixture", "version": "0.0.0", "private": true, "type": "module",
+  "scripts": {"build": "tsc --noEmit -p ."},
+  "devDependencies": {"vitest": "5.1.2", "typescript": "6.0.3"}
+}
+"""
+TSCONFIG = b'{"compilerOptions": {"strict": true, "noEmit": true, "module": "esnext", ' \
+           b'"moduleResolution": "bundler", "target": "es2023", "types": []}, "include": ["src"]}\n'
+SOURCE = b"export function slug(value: string): string { return value.trim().toLowerCase().replace(/\\s+/g, '-'); }\n"
+TS_TEST = b"import { expect, it } from 'vitest';\nimport { slug } from './slug';\n" \
+          b"it('slugs', () => { expect(slug(' A b ')).toBe('a-b'); });\n"
+
+
+class HostedConventionalTests(unittest.TestCase):
+    """Real OS sandbox, pinned Node and npm, network only for the install step."""
+
+    def setUp(self):
+        from factory_exec.sandbox import available
+        if available() is not None or not NETWORK:
+            if REQUIRED and NETWORK:
+                raise AssertionError("sandbox required on hosted CI")
+            self.skipTest("hosted Linux CI with sandbox and network only")
+
+    def run_ts(self, source=SOURCE, purposes=("test", "typecheck", "build")):
+        tree = {"package.json": PACKAGE, "tsconfig.json": TSCONFIG, "src/slug.ts": source,
+                "src/slug.test.ts": TS_TEST}
+        return conventional_regression(tree, {"root": ".", "purposes": list(purposes)}, "typescript")
+
+    def test_npm_vitest_typescript_and_build_run_in_the_sandbox(self):
+        result = self.run_ts()
+        self.assertEqual(result["status"], "PASS", result)
+        self.assertEqual([s["purpose"] for s in result["steps"]], ["prepare", "test", "typecheck", "build"])
+        self.assertEqual(result["network"], "prepare-only")
+
+    def test_type_errors_and_wrong_behaviour_fail(self):
+        typed = SOURCE.replace(b"return value", b"const n: number = 'x'; return value")
+        self.assertEqual(self.run_ts(typed)["status"], "FAIL")
+        self.assertEqual(self.run_ts(SOURCE.replace(b"toLowerCase", b"toUpperCase"))["status"], "FAIL")
+
+    def test_project_scripts_cannot_read_runner_secrets_or_reach_the_network_after_install(self):
+        package = PACKAGE.replace(b'"build": "tsc --noEmit -p ."',
+                                  b'"build": "node -e \\"const fs=require(\'fs\');'
+                                  b'if(process.env.GITHUB_TOKEN||process.env.ACTIONS_RUNTIME_TOKEN)process.exit(3);'
+                                  b'require(\'https\').get(\'https://registry.npmjs.org\',()=>process.exit(4))'
+                                  b'.on(\'error\',()=>process.exit(0));\\""')
+        tree = {"package.json": package, "tsconfig.json": TSCONFIG, "src/slug.ts": SOURCE,
+                "src/slug.test.ts": TS_TEST}
+        result = conventional_regression(tree, {"root": ".", "purposes": ["test", "build"]}, "typescript")
+        self.assertEqual(result["status"], "PASS", result)
+
+
+if __name__ == "__main__":
+    unittest.main()

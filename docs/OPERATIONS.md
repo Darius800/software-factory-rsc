@@ -62,6 +62,47 @@ separation, expiry and revocation fencing are covered by offline durable-store
 tests in this repository. Provider billing and CI minutes are not verified by
 these tests; a reservation is not proof of external consumption or cost.
 
+## Execution profiles (v1.1.0)
+
+Each registry entry chooses `execution_profile`. Omitting it keeps `strict`, the
+v1.0.0 behaviour.
+
+| Profile | Toolchains | Execution | Waves |
+| --- | --- | --- | --- |
+| `strict` | `ACCREDITED_TOOLCHAINS` only | independent executors and isolated verifiers | 3 |
+| `standard` | any known toolchain | the project's own commands in the OS sandbox | 3 |
+| `fast` | any known toolchain | as `standard` | 1 |
+
+`standard` and `fast` need a `conventional` contract in the registry entry, for
+example `{"root": "apps/web", "purposes": ["test", "typecheck", "lint", "build"]}`.
+
+**How commands run.**
+- The Core plans every command from the detected project; the contract never
+  supplies a command line. A Node project runs `npm ci` or
+  `pnpm install --frozen-lockfile` with `--ignore-scripts`, then Vitest or Jest,
+  `tsc --noEmit`, ESLint and `npm run build` (for example `next build`). Python,
+  Java and PHP projects use their adapters.
+- Commands run in the OS sandbox:
+  - an unprivileged user and a disposable workspace;
+  - an empty environment, hidden runner home and temp, and no credentials;
+  - network only for the dependency install step.
+- Node, npm and npx are the pinned distribution (`v24.23.0`).
+
+**Evidence.** The regression receipt records each step's purpose, exit code and
+duration, and the test counts. It never records raw output. A failed install,
+a missing tool, a skipped test or an unreadable report is inconclusive.
+Conventional execution runs project scripts, so its framework report is
+candidate-influenced evidence, not the STRICT independent verdict.
+
+**What profiles do not change.** Authorization, budget, Codex review, the
+Auditor, provenance and the human merge stay the same in every profile.
+
+**STRICT pilots.** A STRICT pilot of a non-accredited toolchain
+(`PILOT_ADMISSIONS`) is disabled. Enabling one needs owner authorization and a
+reviewed Core change. The change must bind the toolchain to one project,
+repository and specification. Reusing a specification identifier elsewhere
+admits nothing.
+
 ## Incident and unknown outcome recovery
 
 Re-run only `GET` calls after bounded transient transport failures. Never

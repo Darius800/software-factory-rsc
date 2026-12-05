@@ -10,6 +10,7 @@ failure) and otherwise through LocalTreeBox, which reproduces the process
 interface without isolation. They need npm to prepare the Core-pinned Vitest
 and TypeScript runtimes and Node 22.18 or newer.
 """
+import json
 import os
 import re
 import shutil
@@ -344,7 +345,7 @@ class PinnedNodeTests(unittest.TestCase):
 
 
 class PilotAdmissionTests(unittest.TestCase):
-    """Only SBX-0003, opted in, isolated and package-free, runs typescript-vitest."""
+    """STRICT pilot admission: disabled by default and bound to project, repository and spec."""
 
     def documents(self, **change):
         from factory_pipeline import registry
@@ -364,9 +365,12 @@ class PilotAdmissionTests(unittest.TestCase):
                 if change.get("include", True):
                     binding["regression_include"] = change.get("patterns", ["tests/ts/**/*.test.mts"])
                 binding.update(change.get("binding", {}))
-            elif name == "sandbox.json" and change.get("toolchain", "typescript-vitest") != "python-unittest":
-                data["language"] = data["adapter"] = registry.TOOLCHAINS[
-                    change.get("toolchain", "typescript-vitest")][0]
+            elif name == "sandbox.json":
+                if change.get("toolchain", "typescript-vitest") != "python-unittest":
+                    data["language"] = data["adapter"] = registry.TOOLCHAINS[
+                        change.get("toolchain", "typescript-vitest")][0]
+                if "repository" in change:
+                    data["repository"] = change["repository"]
             elif name == "SBX-0001.json":
                 data["spec_id"] = change.get("spec_id", "SBX-0003")
                 data["scope"]["write"] = change.get("writes", ["factory_ts/tag.mts", "tests/ts/tag.test.mts"])
@@ -378,27 +382,52 @@ class PilotAdmissionTests(unittest.TestCase):
             return data
         return mock.patch.object(registry, "_document", side_effect=documents)
 
-    def register(self, **change):
+    # The repository the Core registry really declares, read before any patching.
+    REPOSITORY = json.loads((Path(__file__).resolve().parents[1] / "factory_pipeline" / "projects"
+                             / "sandbox.json").read_text(encoding="utf-8"))["repository"]
+
+    def admission(self):
+        from factory_pipeline import registry
+        repository = self.REPOSITORY
+        return mock.patch.dict(registry.PILOT_ADMISSIONS, {"typescript-vitest": {
+            "project": "sandbox", "repository": repository, "spec_id": "SBX-0003"}})
+
+    def register(self, admitted=True, **change):
         from factory_pipeline import registry
         with self.documents(**change):
-            return registry.registered_task("sandbox", "email-normalization")
+            if not admitted:
+                return registry.registered_task("sandbox", "email-normalization")
+            with self.admission():
+                return registry.registered_task("sandbox", "email-normalization")
 
-    def test_the_named_pilot_is_admitted_and_marked(self):
+    def test_the_pilot_is_disabled_until_a_reviewed_core_change_names_it(self):
+        from factory_pipeline import PipelineError, registry
+        self.assertEqual(registry.PILOT_ADMISSIONS, {})
+        with self.assertRaisesRegex(PipelineError, "not accredited"):
+            self.register(admitted=False)
+
+    def test_a_named_pilot_is_admitted_and_marked(self):
         task = self.register()
         self.assertEqual((task.toolchain, task.accreditation_pilot), ("typescript-vitest", True))
         self.assertIs(task.execution_contract()["accreditation_pilot"], True)
 
-    def test_typescript_is_not_accredited_globally(self):
-        from factory_pipeline import PipelineError, registry
-        self.assertEqual(registry.ACCREDITED_TOOLCHAINS, frozenset({"python-unittest"}))
-        self.assertEqual(registry.PILOT_TOOLCHAINS, {"typescript-vitest": "SBX-0003"})
-        self.assertNotIn("accreditation_pilot",
-                         registry.registered_task("sandbox", "email-normalization").execution_contract())
-        for change in ({"pilot": None}, {"pilot": False}, {"spec_id": "SBX-0004"}, {"include": False},
-                       {"toolchain": "javascript-vitest", "writes": ["factory_ts/tag.mjs", "tests/ts/tag.test.mjs"],
-                        "binding": {"test_module": "factory_ts/tag.mjs"}, "include": False}):
+    def test_reusing_the_identifier_elsewhere_admits_nothing(self):
+        from factory_pipeline import PipelineError
+        for change in ({"repository": "someone/else"}, {"spec_id": "SBX-0004"}, {"pilot": None}, {"pilot": False},
+                       {"include": False}):
             with self.subTest(change=change), self.assertRaisesRegex(PipelineError, "not accredited"):
                 self.register(**change)
+        from factory_pipeline import registry
+        with self.documents(), mock.patch.dict(registry.PILOT_ADMISSIONS, {"typescript-vitest": {
+                "project": "other", "repository": self.REPOSITORY,
+                "spec_id": "SBX-0003"}}), self.assertRaisesRegex(PipelineError, "not accredited"):
+            registry.registered_task("sandbox", "email-normalization")
+
+    def test_typescript_is_not_accredited_globally(self):
+        from factory_pipeline import registry
+        self.assertEqual(registry.ACCREDITED_TOOLCHAINS, frozenset({"python-unittest"}))
+        self.assertNotIn("accreditation_pilot",
+                         registry.registered_task("sandbox", "email-normalization").execution_contract())
 
     def test_pilot_refusals_for_unsafe_bindings(self):
         from factory_pipeline import PipelineError
@@ -424,8 +453,7 @@ class PilotAdmissionTests(unittest.TestCase):
                 data["projects"]["sandbox"]["specifications"]["email-normalization"]["regression_include"] = [
                     "tests/**/*.test.ts"]
             return data
-        with mock.patch.object(registry, "_document", side_effect=documents), \
-                self.assertRaisesRegex(PipelineError, "requires the TypeScript executor"):
+        with mock.patch.object(registry, "_document", side_effect=documents),                 self.assertRaisesRegex(PipelineError, "requires the TypeScript executor"):
             registry.registered_task("sandbox", "email-normalization")
 
     def test_executor_scope_requires_the_isolated_typescript_toolchain(self):

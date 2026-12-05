@@ -27,6 +27,7 @@ from factory_exec.native_packages import (install_native_packages, prepare_npm_a
 from factory_exec.oracle import run_oracle, run_polyglot_oracle
 from factory_exec import node_toolchain
 from factory_exec.typescript_regression import isolated_regression
+from factory_exec.conventional import conventional_regression
 from factory_exec.line_coverage import measure_coverage, validate_report
 from factory_exec import ExecError
 from factory_exec.node_runtime import install_node_runtime, prepare_node_runtime
@@ -44,7 +45,7 @@ from factory_pipeline.controller import advance, installation_api
 from factory_pipeline.delegated import DelegatedAdmission, DelegatedAuthority, is_tester_revocation_grant
 from factory_pipeline.intake import PUSH_REF, parse_push_command
 from factory_pipeline.providers import GO_CHAT, OpenCodeGo, claude_command, run_claude, validate_claude_init
-from factory_pipeline.registry import TOOLCHAINS, registered_task, verify_oracle_binding
+from factory_pipeline.registry import MAX_WAVES, TOOLCHAINS, registered_task, verify_oracle_binding
 from factory_pipeline.package_contract import validate_active_packages
 from factory_pipeline.reviewer import CodexReviewer, OpenCodeReviewer, validate_review
 from factory_pipeline.publisher import _head, _object, publish_branch
@@ -161,9 +162,12 @@ def unittest_status(counts, declared):
 
 class PilotExecutor:
     def __init__(self, toolchain="python-unittest", *, java_pins=(), java_native=None, native_packages=None,
-                 java_source_scope=(), regression_include=()):
+                 java_source_scope=(), regression_include=(), conventional=None):
         if toolchain not in TOOLCHAINS:
             raise PipelineError("unaccredited cloud executor")
+        if conventional is not None and (regression_include or native_packages is not None or java_native is not None):
+            raise PipelineError("conventional execution excludes STRICT executor contracts")
+        self.conventional = copy.deepcopy(conventional)
         if regression_include and (toolchain != "typescript-vitest" or native_packages is not None):
             raise PipelineError("declared regression scope requires the isolated TypeScript executor")
         self.regression_include = tuple(regression_include)
@@ -326,6 +330,9 @@ class PilotExecutor:
         return result
 
     def regression(self, tree, candidate_paths=None):
+        if self.conventional is not None:
+            # FAST/STANDARD: the project's own commands in the OS sandbox, no credentials.
+            return conventional_regression(tree, self.conventional, self.language)
         if self.regression_include:
             return self.typescript_regression(tree, candidate_paths)
         if self.native_packages is not None:
@@ -1461,7 +1468,8 @@ def run(core, api, stage, comment_id, registered):
                                             java_native=registered.java_native(),
                                             java_source_scope=(*spec["scope"]["read"], *spec["scope"]["write"]),
                                             native_packages=registered.native_packages(),
-                                            regression_include=tuple(registered.tester.get("regression_include", ()))),
+                                            regression_include=tuple(registered.tester.get("regression_include", ())),
+                                            conventional=registered.conventional),
                      scanner=lambda base, cand: _scan(base, cand, _candidate_security_profile(spec),
                                                        java_pins=registered.java_pins(),
                                                        java_native=registered.java_native(),
@@ -1521,8 +1529,8 @@ def main():
             if output:
                 runner = os.environ.get("FACTORY_RUNNER", "")
                 wave = re.fullmatch(r"attempt-([1-3])-final", runner)
-                continue_waves = (orchestration.continue_waves(state, int(wave.group(1)))
-                                  if wave else False)
+                continue_waves = (orchestration.continue_waves(
+                    state, int(wave.group(1)), MAX_WAVES[registered.execution_profile]) if wave else False)
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"task_state={state}\ncontinue_waves={str(continue_waves).lower()}\n")
     finally:

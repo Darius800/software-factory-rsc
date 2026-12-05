@@ -53,10 +53,18 @@ class Sandbox:
     """One sandbox per task step. Layout under /srv/factory/<id>/: work (candidate, sbx-owned),
     trusted (root-owned, mounted read-only), home (sbx-owned)."""
 
-    def __init__(self, runner_temp: str | None = None):
+    def __init__(self, runner_temp: str | None = None, path_prefix: str | None = None):
         reason = available()
         if reason:
             raise SandboxUnavailable(reason)
+        # Optional trusted tool directory placed before SAFE_PATH (the pinned Node
+        # distribution): absolute, root-owned and not writable by group or others.
+        if path_prefix is not None:
+            info = Path(path_prefix).lstat() if Path(path_prefix).is_absolute() else None
+            if (info is None or not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                    or not re.fullmatch(r"/[A-Za-z0-9_./-]+", path_prefix) or ":" in path_prefix):
+                raise ExecError("invalid trusted tool path prefix")
+        self.path_prefix = path_prefix
         self.id = uuid.uuid4().hex[:12]
         self.root = BASE / self.id
         self.work, self.trusted, self.home = self.root / "work", self.root / "trusted", self.root / "home"
@@ -161,6 +169,9 @@ class Sandbox:
             raise ExecError("trusted tree verification failed")
         return target
 
+    def _path(self) -> str:
+        return f"{self.path_prefix}:{SAFE_PATH}" if getattr(self, "path_prefix", None) else SAFE_PATH
+
     def _script(self, argv: list[str], cwd: Path, network: bool, *, local_ipc: bool = False) -> list[str]:
         if local_ipc and network:
             raise ExecError("local IPC requires an isolated network namespace")
@@ -176,7 +187,7 @@ class Sandbox:
                  f"cd {shlex.quote(str(cwd))} && exec prlimit {' '.join(LIMITS)} -- "
                  f"setpriv --reuid={self.uid} --regid={self.gid} --clear-groups --no-new-privs "
                  f"--inh-caps=-all --bounding-set=-all --reset-env -- "
-                 f"/usr/bin/env -i PATH={SAFE_PATH} HOME={self.home} LANG=C.UTF-8 \"$@\"")
+                 f"/usr/bin/env -i PATH={self._path()} HOME={self.home} LANG=C.UTF-8 \"$@\"")
         ns = ["unshare", "--pid", "--fork", "--kill-child", "--mount-proc", "--mount", "--ipc", "--uts"]
         if not network:
             ns.append("--net")

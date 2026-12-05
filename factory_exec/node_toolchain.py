@@ -1,11 +1,13 @@
 """Core-pinned Node.js runtime for the TypeScript executor.
 
-The TypeScript oracle, the isolated Vitest regression and the type check run
-only on this exact Node release, never on whatever ``node`` the host provides.
-The supervisor downloads the official archive, verifies its SHA-256 (the value
-published in the release's SHASUMS256.txt) and the SHA-256 of the extracted
-binary, and installs the binary root-owned under /opt, outside every path the
-sandbox hides. Each use re-verifies the binary and its reported version.
+The TypeScript oracle, the isolated Vitest regression, the type check and the
+conventional (FAST/STANDARD) Node commands run only on this exact Node release
+and its bundled npm, never on whatever ``node`` the host provides. The
+supervisor downloads the official archive, verifies its SHA-256 (the value
+published in the release's SHASUMS256.txt), extracts it as data, verifies the
+SHA-256 of the binary, and installs the distribution root-owned under /opt,
+outside every path the sandbox hides. Each use re-verifies the binary and its
+reported version.
 """
 
 import hashlib
@@ -26,14 +28,18 @@ ARCHIVE = f"node-{VERSION}-linux-x64.tar.xz"
 URL = f"https://nodejs.org/dist/{VERSION}/{ARCHIVE}"
 ARCHIVE_SHA256 = "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369"
 BINARY_SHA256 = "20cde0b1c49e2e26eb1807a4db216f18b015dd4c94e7a04fcab6b1bbaed35ec7"
-MEMBER = f"node-{VERSION}-linux-x64/bin/node"
+PREFIX = f"node-{VERSION}-linux-x64"
 INSTALL_ROOT = Path("/opt/factory-node")
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_BINARY = 256 * 1024 * 1024
 
 
+def bin_dir() -> Path:
+    return INSTALL_ROOT / VERSION / "bin"
+
+
 def node_path() -> Path:
-    return INSTALL_ROOT / VERSION / "node"
+    return bin_dir() / "node"
 
 
 def _sha256(path: Path) -> str:
@@ -63,17 +69,17 @@ def verify(path: Path) -> str:
     return str(path)
 
 
-def _extract_binary(archive: Path, target: Path) -> None:
+def _extract(archive: Path, target: Path) -> Path:
+    """Extract the verified archive as plain data (no absolute paths, devices or escapes)."""
     with tarfile.open(archive, "r:xz") as bundle:
-        member = bundle.getmember(MEMBER)
-        if not member.isreg() or member.size > MAX_BINARY:
+        members = bundle.getmembers()
+        if any(not (m.name == PREFIX or m.name.startswith(PREFIX + "/")) for m in members):
+            raise ExecError("unexpected Node archive layout")
+        node = bundle.getmember(f"{PREFIX}/bin/node")
+        if not node.isreg() or node.size > MAX_BINARY:
             raise ExecError("unexpected Node archive member")
-        source = bundle.extractfile(member)
-        if source is None:
-            raise ExecError("unexpected Node archive member")
-        with open(target, "wb") as output:
-            while chunk := source.read(1 << 20):
-                output.write(chunk)
+        bundle.extractall(target, filter="data")
+    return target / PREFIX
 
 
 def ensure() -> str:
@@ -84,7 +90,7 @@ def ensure() -> str:
     if not sys.platform.startswith("linux"):
         raise ExecError("pinned Node runtime is available on Linux runners only")
     with tempfile.TemporaryDirectory() as directory:
-        archive, binary = Path(directory) / ARCHIVE, Path(directory) / "node"
+        archive = Path(directory) / ARCHIVE
         try:
             with urllib.request.urlopen(URL, timeout=120) as response:  # noqa: S310 (fixed https URL)
                 data = response.read(MAX_ARCHIVE + 1)
@@ -94,15 +100,19 @@ def ensure() -> str:
             raise ExecError("Node archive differs from the reviewed checksum")
         archive.write_bytes(data)
         try:
-            _extract_binary(archive, binary)
+            distribution = _extract(archive, Path(directory) / "dist")
         except (tarfile.TarError, KeyError, lzma.LZMAError, OSError) as exc:
             raise ExecError("Node archive cannot be extracted") from exc
-        if _sha256(binary) != BINARY_SHA256:
+        if _sha256(distribution / "bin" / "node") != BINARY_SHA256:
             raise ExecError("Node binary differs from the reviewed checksum")
-        result = subprocess.run(["sudo", "-n", "install", "-D", "-m", "0755", "-o", "root", "-g", "root",
-                                 "--", str(binary), str(path)], capture_output=True, timeout=120)
-        if result.returncode:
-            raise ExecError("pinned Node runtime installation failed")
+        target = INSTALL_ROOT / VERSION
+        for args in (("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "--", str(INSTALL_ROOT)),
+                     ("cp", "-a", "--no-dereference", str(distribution), str(target)),
+                     ("chown", "-R", "-h", "root:root", str(target)),
+                     ("chmod", "-R", "go-w", str(target))):
+            result = subprocess.run(["sudo", "-n", *args], capture_output=True, timeout=300)
+            if result.returncode:
+                raise ExecError("pinned Node runtime installation failed")
     return verify(path)
 
 

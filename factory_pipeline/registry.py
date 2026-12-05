@@ -10,6 +10,7 @@ from factory_governance.policy import path_is_safe, path_matches
 from factory_governance.project import validate_project
 from factory_governance.spec import validate_spec, OWNER_EXECUTION_FIELDS
 from factory_exec import ExecError
+from factory_exec.conventional import validate_contract as validate_conventional
 from factory_exec.typescript_regression import CONFIG_NAMES, validate_include
 from factory_exec.java_dependencies import JarPin, validate_pins
 from factory_exec.java_repository import RepositoryPin, validate_repository_pins
@@ -49,13 +50,22 @@ TOOLCHAINS = {"python-unittest": ("python", "unittest"),
 # toolchains with hosted end-to-end pilot evidence are admitted. The others
 # remain experimental executors until a reviewed Core change accredits them.
 ACCREDITED_TOOLCHAINS = frozenset({"python-unittest"})
-# Two-phase admission (v1.1.0): a toolchain that is not accredited may run only
-# its single hosted accreditation pilot. The registry entry must opt in with
-# "accreditation_pilot": true, the specification must be exactly the named
-# pilot, the binding must declare the isolated regression scope, and no
-# application packages are admitted. Accreditation itself needs a later Core
-# change with the pilot's hosted evidence.
-PILOT_TOOLCHAINS = {"typescript-vitest": "SBX-0003"}
+# Execution profiles (v1.1.0), chosen per registry entry:
+# - "strict" (default; unchanged behaviour): only ACCREDITED_TOOLCHAINS, with the
+#   independent executors and isolated verifiers.
+# - "standard" and "fast": any known toolchain, run conventionally (the
+#   project's own install, test, type check, lint and build commands) in the OS
+#   sandbox without credentials (factory_exec.conventional). Authorization,
+#   budget, review, audit, provenance and human merge are unchanged.
+#   "fast" differs only by allowing one wave.
+EXECUTION_PROFILES = ("fast", "standard", "strict")
+MAX_WAVES = {"fast": 1, "standard": 3, "strict": 3}
+# STRICT accreditation pilots of a non-accredited toolchain. Disabled: a pilot
+# needs an explicit owner authorization and a reviewed Core change that names
+# it here, bound to the exact project, repository and specification, so that
+# reusing an identifier in another project or repository admits nothing. Shape:
+# {"typescript-vitest": {"project": "<id>", "repository": "<owner/name>", "spec_id": "SBX-0003"}}
+PILOT_ADMISSIONS: dict[str, dict] = {}
 
 
 @dataclass(frozen=True)
@@ -70,6 +80,8 @@ class RegisteredTask:
     allowed_write: tuple[str, ...]
     reviewer_accreditation: dict | None
     accreditation_pilot: bool = False
+    execution_profile: str = "strict"
+    conventional: dict | None = None
 
     def validate_scope(self, spec: dict) -> None:
         validate_spec(spec, self.project)
@@ -90,7 +102,9 @@ class RegisteredTask:
         return {"owner": self.owner, "installation_variable": self.installation_variable,
                 "toolchain": self.toolchain, "allowed_write": list(self.allowed_write), "tester": self.tester,
                 "reviewer_accreditation": self.reviewer_accreditation,
-                **({"accreditation_pilot": True} if self.accreditation_pilot else {})}
+                **({"accreditation_pilot": True} if self.accreditation_pilot else {}),
+                **({"execution_profile": self.execution_profile, "conventional": self.conventional}
+                   if self.execution_profile != "strict" else {})}
 
 
 def _document(name: str) -> dict:
@@ -125,22 +139,41 @@ def registered_task(project_id: str, spec_key: str) -> RegisteredTask:
     toolchain = entry["toolchain"]
     if toolchain not in TOOLCHAINS or TOOLCHAINS[toolchain][0] != project["language"]:
         raise PipelineError("registered toolchain has no independent cloud executor")
+    profile = entry.get("execution_profile", "strict")
+    if profile not in EXECUTION_PROFILES:
+        raise PipelineError("invalid execution profile")
     pilot = entry.get("accreditation_pilot", False)
     if type(pilot) is not bool:
         raise PipelineError("invalid accreditation pilot flag")
-    if toolchain in ACCREDITED_TOOLCHAINS:
-        if pilot:
-            raise PipelineError("accreditation pilot flag on an accredited toolchain")
-    elif not (pilot and PILOT_TOOLCHAINS.get(toolchain) == spec.get("spec_id")
-              and isinstance(binding, dict) and "regression_include" in binding
-              and "native_packages" not in binding and not spec.get("dependencies")):
-        raise PipelineError("NOT_READY: registered toolchain is not accredited", [toolchain])
+    conventional = None
+    if profile != "strict":
+        # FAST/STANDARD: conventional execution of any known toolchain; no
+        # accreditation, and no STRICT-only pilot or isolated-regression binding.
+        if pilot or (isinstance(binding, dict) and "regression_include" in binding):
+            raise PipelineError("STRICT pilot settings in a conventional profile")
+        try:
+            conventional = validate_conventional(entry.get("conventional"), project["language"])
+        except ExecError as exc:
+            raise PipelineError("invalid conventional execution contract") from exc
+    elif toolchain in ACCREDITED_TOOLCHAINS:
+        if pilot or "conventional" in entry:
+            raise PipelineError("accreditation pilot or conventional contract on an accredited toolchain")
+    else:
+        admission = PILOT_ADMISSIONS.get(toolchain)
+        if not (pilot and isinstance(admission, dict) and "conventional" not in entry
+                and admission.get("project") == project_id
+                and admission.get("repository") == project["repository"]
+                and admission.get("spec_id") == spec.get("spec_id")
+                and isinstance(binding, dict) and "regression_include" in binding
+                and "native_packages" not in binding and not spec.get("dependencies")):
+            raise PipelineError("NOT_READY: registered toolchain is not accredited", [toolchain])
     reviewed_java_pins(spec, binding, toolchain)
     allowed = entry["allowed_write"]
     if not isinstance(allowed, list) or not allowed or any(not path_is_safe(path) for path in allowed):
         raise PipelineError("invalid registered write scope")
     registration = RegisteredTask(project, spec, owner, installation, tuple(refs), entry["toolchain"], binding,
-                                  tuple(allowed), entry.get("reviewer_accreditation"), pilot)
+                                  tuple(allowed), entry.get("reviewer_accreditation"), pilot, profile,
+                                  conventional)
     registration.validate_scope(spec)
     validate_binding(spec, binding, project["language"])
     validate_target(project, spec)

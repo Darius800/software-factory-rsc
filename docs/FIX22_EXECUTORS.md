@@ -242,16 +242,20 @@ admitted (`ACCREDITED_TOOLCHAINS`).
 
 ### TypeScript/Vitest: accreditation pilot (v1.1.0)
 
-`typescript-vitest` is **not accredited**. Version 1.1.0 admits it for exactly
-one hosted accreditation pilot, `SBX-0003`, and only when all of these hold
-(`registry.PILOT_TOOLCHAINS`, enforced in `registered_task`):
+`typescript-vitest` is **not accredited** for the STRICT profile (FAST and
+STANDARD run it conventionally; see `docs/OPERATIONS.md`). A STRICT
+accreditation pilot is **disabled**: `registry.PILOT_ADMISSIONS` is empty until
+the owner authorizes one and a reviewed Core change names it, bound to one
+project, repository and specification. When enabled, the pilot is admitted
+only when all of these hold (enforced in `registered_task`):
 
 - the registry entry sets `"accreditation_pilot": true`;
-- the specification is `SBX-0003`;
+- the project ID, its repository and the specification ID equal the
+  `PILOT_ADMISSIONS` entry (the planned pilot is `SBX-0003`);
 - the binding declares `regression_include`;
 - there are no application packages (`native_packages` or `dependencies`).
 
-Every other project that uses the toolchain is still refused with
+Every other STRICT use of the toolchain is refused with
 `NOT_READY: registered toolchain is not accredited`. The execution contract of
 the task is marked `"accreditation_pilot": true`. Admitting the toolchain for
 general use needs a later reviewed Core change with the pilot's hosted
