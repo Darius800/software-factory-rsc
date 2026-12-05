@@ -160,7 +160,9 @@ jobs:
     secrets:
       app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
 
-  # Wave 1 runs authorize, tester and red; later waves start at the developer.
+  # Wave 1 runs authorize, tester and red; later waves start at the developer. Every job after
+  # the developer uses !cancelled(): in later waves authorize, tester and red are skipped, and
+  # GitHub's implicit success() would otherwise skip the whole rest of the wave.
   authorize:
     needs: route
     if: needs.route.outputs.operation == 'run' && inputs.wave == 'attempt-1'
@@ -252,7 +254,7 @@ jobs:
 
   verify:
     needs: [route, developer]
-    if: needs.developer.result == 'success'
+    if: "!cancelled() && needs.developer.result == 'success'"
     permissions:
       contents: write
       actions: read
@@ -273,7 +275,7 @@ jobs:
 
   conclude:
     needs: [route, verify]
-    if: needs.verify.result == 'success'
+    if: "!cancelled() && needs.verify.result == 'success'"
     permissions:
       contents: write
       actions: read
@@ -294,7 +296,7 @@ jobs:
 
   continue:
     needs: [route, conclude]
-    if: needs.conclude.result == 'success' && needs.conclude.outputs.continue_waves == 'true'
+    if: "!cancelled() && needs.conclude.result == 'success' && needs.conclude.outputs.continue_waves == 'true'"
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -325,7 +327,7 @@ jobs:
   next-task:
     needs: [route, conclude]
     if: >-
-      needs.conclude.result == 'success' &&
+      !cancelled() && needs.conclude.result == 'success' &&
       (needs.conclude.outputs.task_state == 'READY_FOR_MERGE' || needs.conclude.outputs.task_state == 'GO')
     runs-on: ubuntu-24.04
     timeout-minutes: 3

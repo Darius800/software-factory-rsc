@@ -172,3 +172,18 @@ class GroupedStageContractTests(unittest.TestCase):
                 else:
                     with self.assertRaises(StageFailure):
                         cloud.advance_cloud_stage(ctx, "review", "codex")
+
+
+class LaterWaveJobConditionTests(unittest.TestCase):
+    """Hosted simulation defect (simulation run 47570316209): in wave 2 the jobs after the
+    developer were skipped, because their upstream authorize, tester and red jobs are skipped
+    in later waves and GitHub applies an implicit success() status check. The task stayed in
+    SECURITY_VERIFIED with its only follow-up wave spent."""
+
+    def test_every_job_after_the_developer_overrides_the_implicit_success_check(self):
+        blocks = jobs(TEMPLATE.read_text(encoding="utf-8"))
+        for name in ("developer", "verify", "conclude", "continue", "next-task"):
+            with self.subTest(job=name):
+                condition = re.split(r"\n    (?:runs-on|permissions|uses):", blocks[name].split("if:", 1)[1])[0]
+                self.assertIn("!cancelled()", condition)
+                self.assertRegex(condition, r"needs\.[a-z-]+\.result == 'success'")
