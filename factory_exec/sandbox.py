@@ -174,10 +174,14 @@ class Sandbox:
 
     def _node_env(self) -> str:
         # With the pinned Node on PATH (conventional execution), every Node process
-        # (npm, npx, Vitest, Vite, next build) runs without V8's WebAssembly trap
-        # handler, whose multi-GiB reservation exceeds the sandbox RLIMIT_AS. The
-        # engine's direct Node calls already pass --disable-wasm-trap-handler.
-        return " NODE_OPTIONS=--disable-wasm-trap-handler" if getattr(self, "path_prefix", None) else ""
+        # (npm, npx, Vitest, Vite, next build) must fit the sandbox RLIMIT_AS (6 GiB,
+        # unchanged). V8's WebAssembly trap handler and glibc's per-thread malloc
+        # arenas (native bundler threads) reserve address space until Vite's Wasm
+        # lexer cannot instantiate. Measured on hosted runners: only both settings
+        # together pass under the unchanged limit. The engine's direct Node calls
+        # already pass --disable-wasm-trap-handler.
+        return (" NODE_OPTIONS=--disable-wasm-trap-handler MALLOC_ARENA_MAX=2"
+                if getattr(self, "path_prefix", None) else "")
 
     def _script(self, argv: list[str], cwd: Path, network: bool, *, local_ipc: bool = False) -> list[str]:
         if local_ipc and network:

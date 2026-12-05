@@ -433,8 +433,11 @@ class SandboxNodeEnvTests(unittest.TestCase):
         return " ".join(box._script(["/opt/node/bin/npx", "vitest"], Path("/srv/factory/x/work"), False))
 
     def test_node_options_only_with_the_pinned_node(self):
-        self.assertIn("NODE_OPTIONS=--disable-wasm-trap-handler", self.script("/opt/factory-node/v24.23.0/bin"))
+        pinned = self.script("/opt/factory-node/v24.23.0/bin")
+        self.assertIn("NODE_OPTIONS=--disable-wasm-trap-handler MALLOC_ARENA_MAX=2", pinned)
+        self.assertIn("--as=6442450944", pinned)                      # the address-space limit is unchanged
         self.assertNotIn("NODE_OPTIONS", self.script(None))
+        self.assertNotIn("MALLOC_ARENA_MAX", self.script(None))
 
 
 class HostedConventionalTests(unittest.TestCase):
