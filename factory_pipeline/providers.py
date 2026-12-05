@@ -335,3 +335,66 @@ def codex_review_state(api: Any, pr: int, candidate_sha: str) -> dict:
                     and r.get("commit_id") == candidate_sha]
         return {"status": "FINDINGS", "detail": f"{len(findings)} finding(s)", "findings": findings}
     return {"status": "CLEAN", "detail": "completed with no unresolved findings"}
+
+
+# ---------------------------------------------------------------------------------------
+# SIMULATION OVERLAY. TEST-ONLY. NEVER MERGED, NEVER USED BY A REAL PROJECT.
+# Appended by pilot-v1.1/simulation/make_sim_engine.py on a "simulation/*" engine branch.
+# It replaces only the three provider boundaries. Everything else is the real engine
+# code: ledger, call receipts and budget, governance, oracle, sandbox, conventional
+# regression, scanners, publication, pull request, deferral, provenance, scheduler.
+# - OpenCode Go (Tester): returns the canned Tester answer for the specification.
+# - Claude Code CLI (Developer): returns the canned Developer answer; no CLI is run.
+# - Codex Cloud review: the first observation of a candidate posts a marker comment
+#   and reports PENDING (as a real deferred review); later observations report CLEAN.
+# Canned answers: <FACTORY_REGISTRY_DIR>/simulation/<spec_id>.json
+#   {"tester": {"oracle_tests": ..., "files": {...}}, "developer": {path: source}}
+# ---------------------------------------------------------------------------------------
+from pathlib import Path as _SimPath
+
+_SIM_SPEC = re.compile(r'"spec_id"\s*:\s*"([A-Z][A-Z0-9]*-[0-9]{4})"')
+
+
+def _sim_answers(text):
+    found = set(_SIM_SPEC.findall(text))
+    if len(found) != 1:
+        raise StageFailure("simulation_spec", "invalid", "simulation could not identify the specification")
+    path = _SimPath(os.environ["FACTORY_REGISTRY_DIR"]) / "simulation" / f"{found.pop()}.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class OpenCodeGo:  # noqa: F811 - simulation overlay
+    def __init__(self, key: str, http=_http, max_percent: int = MAX_USAGE_PERCENT):
+        self._key, self.http, self.max_percent = key, http, max_percent
+
+    def chat(self, model, messages, session, **kwargs):
+        answer = _sim_answers(messages[-1]["content"])["tester"]
+        print(json.dumps({"simulation": "tester", "model": model, "session": session}), flush=True)
+        return {"content": json.dumps(answer), "usage_before": {},
+                "usage": {"max_output_tokens": 0, "finish_reason": "stop", "input_tokens": 0,
+                          "output_tokens": 0, "reasoning_tokens": None}}
+
+
+def run_claude(cmd, cwd, token, prompt, timeout=1800):  # noqa: F811 - simulation overlay
+    files = _sim_answers(prompt)["developer"]
+    print(json.dumps({"simulation": "developer", "paths": sorted(files)}), flush=True)
+    init = {"type": "system", "subtype": "init", "apiKeySource": "none", "model": "claude-sonnet-5-5",
+            "tools": [], "mcp_servers": []}
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(files),
+              "usage": {"input_tokens": 0, "output_tokens": 0}}
+    return ClaudeRun(0, [init, result], b"")
+
+
+def codex_review_state(api, pr, candidate_sha):  # noqa: F811 - simulation overlay
+    marker = f"<!-- simulated-codex-review {candidate_sha} -->"
+    status, comments = api.request("GET", f"issues/{pr}/comments?per_page=100")
+    if status != 200 or not isinstance(comments, list):
+        return {"status": "AMBIGUOUS", "detail": f"comments unreadable (HTTP {status})"}
+    if any(marker in (c.get("body") or "") for c in comments):
+        return {"status": "CLEAN", "detail": "simulated review: completed with no unresolved findings"}
+    status, _ = api.request("POST", f"issues/{pr}/comments", {
+        "body": marker + "\nSimulated Codex review (simulation overlay, no real Codex). "
+                         "The next observation reports CLEAN."})
+    if status != 201:
+        return {"status": "AMBIGUOUS", "detail": f"simulated review marker not posted (HTTP {status})"}
+    return {"status": "PENDING", "detail": "no Codex review state yet"}
