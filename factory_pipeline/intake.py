@@ -102,18 +102,22 @@ def main():
         values = tuple(os.environ[name] for name in ("FACTORY_OPERATION", "FACTORY_PROJECT_ID",
                                                        "FACTORY_SPEC_KEY", "FACTORY_COMMENT_ID"))
         operation, project, spec, comment = values
-        if operation not in ("run", "cancel") or not re.fullmatch(NUMBER, comment):
+        if operation not in ("run", "cancel", "schedule") or not re.fullmatch(NUMBER, comment):
             raise PipelineError("invalid dispatch operation or authorization ID")
         registration = registered_task(project, spec)
+        if ref not in registration.controller_refs:
+            raise PipelineError("untrusted dispatch context")
         if actor == CONTINUATION_ACTOR:
-            # An automatic continuation: only a later run wave, triggered by the job
-            # token of a parent run. The stage jobs admit it against the durable ledger.
-            if (operation != "run" or os.environ.get("GITHUB_TRIGGERING_ACTOR") != CONTINUATION_ACTOR
-                    or not re.fullmatch(r"attempt-[23]", os.environ.get("FACTORY_WAVE", ""))
-                    or not re.fullmatch(NUMBER, os.environ.get("FACTORY_PARENT_RUN", ""))
-                    or ref not in registration.controller_refs):
+            # Job-token dispatches of a parent run: a continuation wave, a scheduler
+            # dispatch (wave 1) or a scheduler pass. The stage jobs admit them against
+            # the durable ledger; nothing here grants authority.
+            parent = os.environ.get("FACTORY_PARENT_RUN", "")
+            if (os.environ.get("GITHUB_TRIGGERING_ACTOR") != CONTINUATION_ACTOR
+                    or not re.fullmatch(NUMBER, parent)
+                    or operation == "cancel"
+                    or (operation == "run" and not re.fullmatch(r"attempt-[123]", os.environ.get("FACTORY_WAVE", "")))):
                 raise PipelineError("untrusted continuation dispatch")
-        elif actor != registration.owner or ref not in registration.controller_refs:
+        elif actor != registration.owner:
             raise PipelineError("untrusted dispatch context")
     else:
         raise PipelineError("unsupported routing event")

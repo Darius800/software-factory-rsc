@@ -21,7 +21,8 @@ class DelegatedAuthority:
         self.api, self.registered, self.book = api, registered, book
         self.task_id, self.comment_id, self.grant = task_id, int(comment_id), grant
         self.project, self.spec = registered.project, registered.spec
-        self.issue = self.spec["source_issue"]["number"]
+        # A batch grant lives on its own queue issue; a single-task grant on the spec issue.
+        self.issue = grant.get("issue", self.spec["source_issue"]["number"])
 
     def authorization(self, issued_at):
         grant = self.grant
@@ -33,7 +34,7 @@ class DelegatedAuthority:
         return {
             "schema_version": "factory.authorization/v1",
             "authorizer": {"login": grant["owner"], "kind": "human"},
-            "repository": self.spec["repository"], "issue": self.issue,
+            "repository": self.spec["repository"], "issue": self.spec["source_issue"]["number"],
             "base_sha": self.spec["base_sha"], "spec_id": self.spec["spec_id"],
             "spec_digest": spec_hash, "project_digest": grant["project_digest"],
             "policy_digest": grant["policy_digest"],

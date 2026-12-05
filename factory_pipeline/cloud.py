@@ -1385,8 +1385,15 @@ def run(core, api, stage, comment_id, registered, continuation=None):
                 delegation = DelegatedAuthority(api, registered, book, task_id, comment_id,
                                                load_strict(body[len(marker):]))
                 auth = delegation.authorization(ctx.clock())
+            elif continuation is not None:
+                raise PipelineError("a scheduler dispatch requires a batch grant")
             else:
                 auth = _authorization(api, spec, comment_id, comment=comment)
+            if continuation is not None:
+                if continuation["wave"] != 1 or not delegation.verify(auth).authenticated:
+                    raise PipelineError("scheduler dispatch lacks a current batch grant")
+                book.claim_dispatch(task_id, os.environ.get("FACTORY_SPEC_KEY", ""), digest(delegation.grant),
+                                    run_id, continuation["parent"])
             admit = _hosted_budget(core, ctx, delegation.grant if delegation else None)
             ctx.base_tree = _tree(api, spec)
             pipeline.validate_target(project, spec, ctx.base_tree)
@@ -1412,11 +1419,15 @@ def run(core, api, stage, comment_id, registered, continuation=None):
         return stored["state"]
 
     auth = pipeline._artifact(ctx, "authorization.json")
-    if continuation is not None:
+    if continuation is not None and continuation["wave"] == 1:
+        # The later stage jobs of a claimed scheduler dispatch.
+        if stage == "cancel" or run_id not in book.continuation_runs(task_id):
+            raise PipelineError("scheduler run was not claimed for this task")
+    elif continuation is not None:
         # A bot-dispatched wave: admitted once per wave, bound to its parent run,
         # the task, its live authorization, its durable state and the wave budget.
-        if stage == "cancel" or auth["authority"]["mechanism"] == "factory-delegation/v1":
-            raise PipelineError("continuations cannot cancel or extend delegated tasks")
+        if stage == "cancel":
+            raise PipelineError("continuations cannot cancel tasks")
         profile = registered.execution_profile
         follow_up = (orchestration.FAST_FOLLOW_UP_STATES if profile == "fast"
                      else orchestration.FOLLOW_UP_STATES)
@@ -1511,6 +1522,67 @@ def run(core, api, stage, comment_id, registered, continuation=None):
     return result.state if result else "NOT_READY"
 
 
+def _merged(api, repository, task_id):
+    """Whether the task's candidate pull request was merged by a human."""
+    owner = repository.split("/")[0]
+    pulls = _pull_requests(api, f"pulls?state=closed&head={owner}:factory/{task_id.lower()}&per_page=5")
+    return any(pr.get("merged_at") for pr in pulls)
+
+
+def schedule(core, api, registered, comment_id, run_id):
+    """Task Scheduler stage: start the next eligible task of the owner's batch grant.
+
+    Uses no provider credential and performs no inference. It reads the trusted
+    queue, the durable ledger and the observed merges, reserves the dispatch
+    once in the ledger, and dispatches the task run with the job token. The
+    dispatched run claims the reservation at authorization (claim_dispatch).
+    """
+    from factory_pipeline import scheduler
+    from factory_pipeline.registry import registry_directory
+    project = registered.project
+    queue = scheduler.validate_queue(load_strict((registry_directory() / "queue.json").read_bytes()))
+    if queue["grant_comment_id"] != comment_id:
+        raise PipelineError("scheduler comment differs from the queue grant")
+    book = (project_state_book(core, project["repository"])
+            if str(getattr(core, "repository", "")).lower() == project["repository"].lower()
+            else core_state_book(core, project["repository"]))
+    body = _object(api, "GET", f"issues/comments/{comment_id}", 200).get("body", "")
+    marker = "factory-delegation/v1\n"
+    if not isinstance(body, str) or not body.startswith(marker):
+        raise PipelineError("scheduler queue does not name a batch grant")
+    grant = load_strict(body[len(marker):])
+    project_id = os.environ["FACTORY_PROJECT_ID"]
+    states, scopes, tasks = {}, {}, {}
+    for row in queue["tasks"]:
+        key = row["spec_key"]
+        entry = registered_task(project_id, key)
+        if entry.project != project:
+            raise PipelineError("queued task belongs to another project")
+        task_id = f"{entry.spec['spec_id']}-{comment_id}"
+        stored = book.load_task(task_id)
+        states[key], scopes[key], tasks[key] = (stored["state"] if stored else None,
+                                                entry.spec["scope"]["write"], (entry, task_id))
+    merged = {key for key, state in states.items()
+              if state in scheduler.WAITING_MERGE and _merged(api, project["repository"], tasks[key][1])}
+    decision, key = scheduler.select(queue, states, merged, scopes, book.active_task() is not None)
+    print(canonical_bytes({"scheduler": decision, "task": key}).decode(), flush=True)
+    if decision != "start":
+        return decision
+    entry, task_id = tasks[key]
+    authority = DelegatedAuthority(api, entry, book, task_id, comment_id, grant)
+    if not authority.verify(authority.authorization(book.clock())).authenticated:
+        print(canonical_bytes({"scheduler": "stopped", "reason": "batch grant not current"}).decode())
+        return "stopped"
+    book.reserve_dispatch(task_id, key, digest(grant), run_id)
+    ref = entry.controller_refs[0][len("refs/heads/"):]
+    status, _ = core.request("POST", f"actions/workflows/{PROJECT_CALLER_WORKFLOW.split('/')[-1]}/dispatches", {
+        "ref": ref, "inputs": {"operation": "run", "project": project_id, "spec_key": key,
+                               "comment_id": comment_id, "wave": "attempt-1", "parent_run": run_id}})
+    if status != 204:
+        raise PipelineError("scheduler dispatch failed", [f"HTTP {status}"])
+    return "started"
+
+
 def _candidate_security_profile(spec):
     """Use the authorized specification profile; a project default may be weaker."""
     return spec["profile"]
@@ -1526,18 +1598,23 @@ def main():
     continuation = None
     actor, trigger = os.environ.get("GITHUB_ACTOR"), os.environ.get("GITHUB_TRIGGERING_ACTOR")
     if actor == CONTINUATION_ACTOR:
-        wave = re.fullmatch(r"attempt-([2-3])-[a-z]+", os.environ.get("FACTORY_RUNNER", ""))
+        runner = os.environ.get("FACTORY_RUNNER", "")
+        wave = re.fullmatch(r"attempt-([2-3])-[a-z]+", runner)
         parent = os.environ.get("FACTORY_PARENT_RUN", "")
         if (trigger != CONTINUATION_ACTOR or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
-                or not wave or not re.fullmatch(r"[1-9][0-9]*", parent)):
+                or not re.fullmatch(r"[1-9][0-9]*", parent)
+                or not (wave or re.fullmatch(r"(attempt-1-)?[a-z]+", runner))):
             raise PipelineError("untrusted controller invocation")
-        continuation = {"wave": int(wave.group(1)), "parent": parent}
+        # Wave 1 of a bot run is a scheduler dispatch of a batch task; later waves continue a task.
+        continuation = {"wave": int(wave.group(1)) if wave else 1, "parent": parent}
     if (os.environ.get("GITHUB_REF") not in registered.controller_refs
             or (continuation is None and actor != registered.owner)):
         raise PipelineError("untrusted controller invocation")
+    if os.environ.get("FACTORY_STAGE") == "schedule":
+        continuation = None                     # the scheduler adds no authority of its own
     stage = os.environ["FACTORY_STAGE"]
     comment_id = os.environ["FACTORY_PILOT_COMMENT_ID"]
-    if stage != "probe" and (stage not in {"authorize", "cancel", *STAGES}
+    if stage != "probe" and (stage not in {"authorize", "cancel", "schedule", *STAGES}
                              or not re.fullmatch(r"[1-9][0-9]*", comment_id)):
         raise PipelineError("invalid pilot stage or authorization comment ID")
     try:
@@ -1559,7 +1636,8 @@ def main():
             # engine repository with a separate client; state stays in the project.
             engine = GitHubAPI(token, context.engine_repository) if context.mode == "project" else core
             _DEPLOYMENT.set((context, engine))
-            state = run(core, api, stage, comment_id, registered, continuation)
+            state = (schedule(core, api, registered, comment_id, os.environ["GITHUB_RUN_ID"])
+                     if stage == "schedule" else run(core, api, stage, comment_id, registered, continuation))
             print("Factory stage:", state)
             if stage == "final" and state not in {
                 "GO", "READY_FOR_MERGE", "REWORK_REQUIRED", "BLOCKED", "CANCELLED", "SECURITY_VERIFIED",

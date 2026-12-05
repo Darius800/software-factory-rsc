@@ -130,13 +130,15 @@ class InvocationTests(unittest.TestCase):
             return cloud.main()
 
     def test_bot_invocations_need_a_continuation_wave_and_parent(self):
-        for change in ({"GITHUB_TRIGGERING_ACTOR": "o"}, {"FACTORY_RUNNER": "attempt-1-developer"},
-                       {"FACTORY_RUNNER": "developer"}, {"FACTORY_PARENT_RUN": ""},
+        for change in ({"GITHUB_TRIGGERING_ACTOR": "o"}, {"FACTORY_PARENT_RUN": ""},
+                       {"FACTORY_RUNNER": "attempt-4-developer"}, {"FACTORY_RUNNER": "x;rm"},
                        {"GITHUB_EVENT_NAME": "issues"}, {"GITHUB_ACTOR": "mallory[bot]"}):
             with self.subTest(change=change), self.assertRaisesRegex(PipelineError, "untrusted controller"):
                 self.main(**change)
-        with self.assertRaisesRegex(RuntimeError, "reached credentials"):
-            self.main()                                   # shape accepted; the ledger decides next
+        # Shapes accepted here; the durable ledger decides (continuation or scheduler claim).
+        for runner in ("attempt-2-developer", "attempt-1-developer", "tester"):
+            with self.subTest(runner=runner), self.assertRaisesRegex(RuntimeError, "reached credentials"):
+                self.main(FACTORY_RUNNER=runner)
 
     def test_route_admits_only_continuation_shaped_bot_dispatches(self):
         base = {"GITHUB_ACTOR": "github-actions[bot]", "GITHUB_TRIGGERING_ACTOR": "github-actions[bot]",

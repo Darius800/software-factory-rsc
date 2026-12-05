@@ -296,6 +296,61 @@ class StateBook:
 
         self._update(build, f"factory: record unknown outcome for {task_id}")
 
+    def reserve_dispatch(self, task_id: str, spec_key: str, grant_digest: str, parent_run: str,
+                         stale_after_seconds: int = 3600) -> None:
+        """Reserve the scheduler's start of one batch task, once.
+
+        Refused while any task holds the repository lock, when the task already
+        exists, or when a recent unclaimed reservation is pending. A reservation
+        that was never claimed (the dispatch did not start) may be replaced after
+        ``stale_after_seconds``.
+        """
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", spec_key)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", grant_digest)
+                or not re.fullmatch(r"[1-9][0-9]*", parent_run)):
+            raise StateError("invalid dispatch reservation")
+        path = f"scheduler/dispatched/{task_id}.json"
+
+        def build(files):
+            if "locks/active-task.json" in files:
+                raise StateError("another task is active in this repository")
+            if f"tasks/{task_id}/task.json" in files:
+                raise StateError("batch task already started")
+            existing = files.get(path)
+            if existing is not None:
+                record = load_strict(existing)
+                age = (parse_time(self.clock()) - parse_time(record["at"])).total_seconds()
+                if record["claimed"] is not None or age < stale_after_seconds:
+                    raise StateError("dispatch already reserved")
+            record = {"task_id": task_id, "spec_key": spec_key, "grant_digest": grant_digest,
+                      "parent": parent_run, "at": self.clock(), "claimed": None}
+            return {path: _json(record)}
+
+        self._update(build, f"factory: reserve dispatch of {task_id}")
+
+    def claim_dispatch(self, task_id: str, spec_key: str, grant_digest: str, run_id: str, parent_run: str) -> None:
+        """Bind a scheduler-dispatched run to its reservation as wave 1, once."""
+        path = f"scheduler/dispatched/{task_id}.json"
+        wave = f"tasks/{task_id}/continuations/1.json"
+
+        def build(files):
+            existing = files.get(path)
+            if existing is None:
+                raise StateError("no scheduler reservation for this task")
+            record = load_strict(existing)
+            if (record["spec_key"] != spec_key or record["grant_digest"] != grant_digest
+                    or record["parent"] != parent_run):
+                raise StateError("scheduler reservation differs from this dispatch")
+            if record["claimed"] is not None:
+                if record["claimed"] == run_id:
+                    return {}
+                raise StateError("continuation replay", ["dispatch already claimed by another run"])
+            claimed = {**record, "claimed": run_id}
+            return {path: _json(claimed),
+                    wave: _json({"run": run_id, "parent": parent_run, "wave": 1, "at": self.clock()})}
+
+        self._update(build, f"factory: claim dispatch of {task_id}")
+
     def continuation_runs(self, task_id: str) -> frozenset[str]:
         """Run IDs durably admitted as automatic continuations of this task."""
         prefix = f"tasks/{task_id}/continuations/"
