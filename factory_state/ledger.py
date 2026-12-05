@@ -296,6 +296,58 @@ class StateBook:
 
         self._update(build, f"factory: record unknown outcome for {task_id}")
 
+    def continuation_runs(self, task_id: str) -> frozenset[str]:
+        """Run IDs durably admitted as automatic continuations of this task."""
+        prefix = f"tasks/{task_id}/continuations/"
+        return frozenset(load_strict(raw)["run"] for name, raw in self.store.snapshot().files.items()
+                         if name.startswith(prefix))
+
+    def admit_continuation(self, task_id: str, wave: int, run_id: str, parent_run: str, auth: dict,
+                           max_waves: int, follow_up: frozenset[str]) -> None:
+        """Admit a github-actions[bot] run as wave `wave` of an owner-authorized task, once.
+
+        The owner's durable task authorization is the trust root. A continuation
+        adds no authority: it may only advance the next permitted wave of the
+        same task while its lock, authorization and follow-up state hold. The
+        parent must be a run already admitted for this task. Each wave admits
+        exactly one run (replays and duplicate dispatches are refused).
+        """
+        if (type(wave) is not int or not 2 <= wave <= max_waves or not re.fullmatch(r"[1-9][0-9]*", run_id)
+                or not re.fullmatch(r"[1-9][0-9]*", parent_run) or run_id == parent_run):
+            raise StateError("invalid continuation request")
+        prefix = f"tasks/{task_id}/continuations/"
+        path = f"{prefix}{wave}.json"
+        auth_digest = digest(auth)
+
+        def build(files):
+            existing = files.get(path)
+            if existing is not None:
+                record = load_strict(existing)
+                if record["run"] == run_id and record["parent"] == parent_run:
+                    return {}                                  # later stage job of the same run
+                raise StateError("continuation replay", ["wave already admitted for another run"])
+            lock = load_strict(files.get("locks/active-task.json", b"null"))
+            task = load_strict(files.get(f"tasks/{task_id}/task.json", b"null"))
+            if (not lock or lock["task_id"] != task_id or lock["authorization_digest"] != auth_digest
+                    or not task or _revoked(files, nonce_key(auth["nonce"]))
+                    or parse_time(self.clock()) >= parse_time(auth["expires_at"])):
+                raise StateError("continuation lacks durable task authority")
+            if task["state"] not in follow_up:
+                raise StateError("task state does not need a continuation", [task["state"]])
+            if any(name.startswith(prefix) and int(name[len(prefix):-5]) >= wave for name in files):
+                raise StateError("continuation wave out of order")
+            if wave > 2 and f"{prefix}{wave - 1}.json" not in files:
+                raise StateError("continuation chain is broken")
+            parents = [load_strict(raw) for name, raw in files.items()
+                       if name.startswith("runs/") and name.split("/")[-1].startswith(parent_run + "-")]
+            if not parents or any(row["task_id"] != task_id for row in parents):
+                raise StateError("continuation parent is not a run of this task")
+            record = {"run": run_id, "parent": parent_run, "wave": wave, "at": self.clock()}
+            return {path: _json(record),
+                    **self._audit_changes(files, task_id, "continuation_admitted", record)}
+
+        self._update(build, f"factory: admit continuation {wave} for {task_id}")
+
     def admitted_run_task(self, run_id: str, attempt: int) -> str | None:
         """The task a hosted run attempt was durably admitted for, if any."""
         suffix = f"/{run_id}-{attempt}.json"

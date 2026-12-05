@@ -25,6 +25,10 @@ on:
       wave:
         type: string
         default: ''
+      parent_run:
+        description: Run that dispatched this automatic continuation (empty for owner runs)
+        type: string
+        default: ''
       stage:
         type: string
         required: true
@@ -52,6 +56,12 @@ on:
       continue_waves:
         description: Whether durable state requires another bounded wave
         value: ${{ jobs.stage.outputs.continue_waves }}
+      continue_mode:
+        description: now (rework) or on_review (wait for the Codex review event)
+        value: ${{ jobs.stage.outputs.continue_mode }}
+      next_wave:
+        description: Wave name for the continuation, when one is needed
+        value: ${{ jobs.stage.outputs.next_wave }}
 
 permissions: {}
 
@@ -63,6 +73,8 @@ jobs:
     outputs:
       task_state: ${{ steps.advance.outputs.task_state }}
       continue_waves: ${{ steps.advance.outputs.continue_waves }}
+      continue_mode: ${{ steps.advance.outputs.continue_mode }}
+      next_wave: ${{ steps.advance.outputs.next_wave }}
     permissions:
       contents: write
       actions: read
@@ -114,6 +126,7 @@ jobs:
           FACTORY_SPEC_KEY: ${{ inputs.spec_key }}
           FACTORY_STAGE: ${{ inputs.stage }}
           FACTORY_PILOT_COMMENT_ID: ${{ inputs.comment_id }}
+          FACTORY_PARENT_RUN: ${{ inputs.parent_run }}
           FACTORY_CORE_TOKEN: ${{ github.token }}
           FACTORY_APP_ID: ${{ inputs.app_id }}
           FACTORY_APP_INSTALLATION_ID: ${{ inputs.installation_id }}

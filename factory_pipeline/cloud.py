@@ -69,6 +69,8 @@ STAGES = {
     "final": {"AUDITED"},
 }
 TERMINAL = {"GO", "READY_FOR_MERGE", "BLOCKED", "CANCELLED"}
+# Automatic continuations are dispatched with the job token of an admitted run.
+CONTINUATION_ACTOR = "github-actions[bot]"
 
 
 def stage_states(profile: str, audit: bool) -> dict:
@@ -1103,11 +1105,11 @@ def _accredited(core, project):
                     and step.get("conclusion") == "success" for step in job.get("steps", [])))
 
 
-def _trusted_controller_run(source, registered, comment_id=None):
+def _trusted_controller_run(source, registered, comment_id=None, continuation_runs=frozenset()):
     """Apply the same registered ref and owner boundary to durable run provenance."""
     deployment = _project_deployment()
     if deployment is not None:
-        return _trusted_project_run(source, registered, deployment[0])
+        return _trusted_project_run(source, registered, deployment[0], continuation_runs)
     actor = source.get("actor") or {}
     trigger = source.get("triggering_actor") or {}
     branch = source.get("head_branch")
@@ -1134,9 +1136,11 @@ def _trusted_controller_run(source, registered, comment_id=None):
         return False
 
 
-def _trusted_project_run(source, registered, context: ExecutionContext):
+def _trusted_project_run(source, registered, context: ExecutionContext, continuation_runs=frozenset()):
     """OPS-02 provenance: an owner run of the private caller workflow that used
-    the engine stage workflow at exactly the pinned engine SHA."""
+    the engine stage workflow at exactly the pinned engine SHA. A
+    github-actions[bot] run qualifies only when the task's durable ledger
+    admitted it as a continuation (ledger.admit_continuation)."""
     actor = source.get("actor") or {}
     trigger = source.get("triggering_actor") or {}
     branch = source.get("head_branch")
@@ -1146,9 +1150,13 @@ def _trusted_project_run(source, registered, context: ExecutionContext):
             and str((source.get("repository") or {}).get("full_name", "")).lower() == context.repository.lower()
             and registered.project["repository"].lower() == context.repository.lower()
             and isinstance(branch, str) and f"refs/heads/{branch}" in registered.controller_refs
-            and actor.get("login") == registered.owner and actor.get("type") == "User"
-            and trigger.get("login") == registered.owner and trigger.get("type") == "User"
-            and source.get("event") in ("workflow_dispatch", "issues")
+            and ((actor.get("login") == registered.owner and actor.get("type") == "User"
+                  and trigger.get("login") == registered.owner and trigger.get("type") == "User"
+                  and source.get("event") in ("workflow_dispatch", "issues"))
+                 or (actor.get("login") == CONTINUATION_ACTOR and actor.get("type") == "Bot"
+                     and trigger.get("login") == CONTINUATION_ACTOR and trigger.get("type") == "Bot"
+                     and source.get("event") == "workflow_dispatch"
+                     and str(source.get("id")) in continuation_runs))
             and any(str(entry.get("path", "")).lower().startswith(expected)
                     and entry.get("sha") == context.engine_sha for entry in referenced))
 
@@ -1188,7 +1196,8 @@ def _prove_evidence(core, ctx, task, registered):
         if key not in run_cache:
             source = _object(core, "GET", f"actions/runs/{run_id}/attempts/{attempt}", 200)
             comment_id = ctx.task_id.rsplit("-", 1)[-1]
-            if not _trusted_controller_run(source, registered, comment_id):
+            if not _trusted_controller_run(source, registered, comment_id,
+                                           ctx.book.continuation_runs(ctx.task_id)):
                 raise PipelineError("evidence source was not the trusted controller")
             jobs = _object(core, "GET", f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", 200)
             if jobs["total_count"] != len(jobs["jobs"]):
@@ -1348,7 +1357,7 @@ def _hosted_budget(core, ctx, grant):
     return admit
 
 
-def run(core, api, stage, comment_id, registered):
+def run(core, api, stage, comment_id, registered, continuation=None):
     project, spec = registered.project, registered.spec
     # OPS-02: a project credential keeps state in the project; otherwise in the Core.
     book = (project_state_book(core, project["repository"])
@@ -1403,6 +1412,16 @@ def run(core, api, stage, comment_id, registered):
         return stored["state"]
 
     auth = pipeline._artifact(ctx, "authorization.json")
+    if continuation is not None:
+        # A bot-dispatched wave: admitted once per wave, bound to its parent run,
+        # the task, its live authorization, its durable state and the wave budget.
+        if stage == "cancel" or auth["authority"]["mechanism"] == "factory-delegation/v1":
+            raise PipelineError("continuations cannot cancel or extend delegated tasks")
+        profile = registered.execution_profile
+        follow_up = (orchestration.FAST_FOLLOW_UP_STATES if profile == "fast"
+                     else orchestration.FOLLOW_UP_STATES)
+        book.admit_continuation(task_id, continuation["wave"], run_id, continuation["parent"], auth,
+                                MAX_WAVES[profile], frozenset(follow_up))
     if auth["authority"]["mechanism"] == "factory-delegation/v1":
         delegation = DelegatedAuthority(api, registered, book, task_id, comment_id,
                                        pipeline._artifact(ctx, "delegation.json"))
@@ -1504,8 +1523,17 @@ def main():
     # pinned engine reusable workflow (state then stays in that project).
     context = execution_context(os.environ, None if os.environ.get("GITHUB_REPOSITORY") == CORE_REPOSITORY
                                 else registered.project["repository"])
+    continuation = None
+    actor, trigger = os.environ.get("GITHUB_ACTOR"), os.environ.get("GITHUB_TRIGGERING_ACTOR")
+    if actor == CONTINUATION_ACTOR:
+        wave = re.fullmatch(r"attempt-([2-3])-[a-z]+", os.environ.get("FACTORY_RUNNER", ""))
+        parent = os.environ.get("FACTORY_PARENT_RUN", "")
+        if (trigger != CONTINUATION_ACTOR or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                or not wave or not re.fullmatch(r"[1-9][0-9]*", parent)):
+            raise PipelineError("untrusted controller invocation")
+        continuation = {"wave": int(wave.group(1)), "parent": parent}
     if (os.environ.get("GITHUB_REF") not in registered.controller_refs
-            or os.environ.get("GITHUB_ACTOR") != registered.owner):
+            or (continuation is None and actor != registered.owner)):
         raise PipelineError("untrusted controller invocation")
     stage = os.environ["FACTORY_STAGE"]
     comment_id = os.environ["FACTORY_PILOT_COMMENT_ID"]
@@ -1531,7 +1559,7 @@ def main():
             # engine repository with a separate client; state stays in the project.
             engine = GitHubAPI(token, context.engine_repository) if context.mode == "project" else core
             _DEPLOYMENT.set((context, engine))
-            state = run(core, api, stage, comment_id, registered)
+            state = run(core, api, stage, comment_id, registered, continuation)
             print("Factory stage:", state)
             if stage == "final" and state not in {
                 "GO", "READY_FOR_MERGE", "REWORK_REQUIRED", "BLOCKED", "CANCELLED", "SECURITY_VERIFIED",
@@ -1545,8 +1573,13 @@ def main():
                 continue_waves = (orchestration.continue_waves(
                     state, int(wave.group(1)), MAX_WAVES[registered.execution_profile],
                     registered.execution_profile) if wave else False)
+                # "now": the next wave has work at once (rework); "on_review": it waits
+                # for the exact-candidate Codex review event, with no runner waiting.
+                mode = ("" if not continue_waves else "now" if state == "REWORK_REQUIRED" else "on_review")
+                next_wave = f"attempt-{int(wave.group(1)) + 1}" if continue_waves else ""
                 with open(output, "a", encoding="utf-8") as handle:
-                    handle.write(f"task_state={state}\ncontinue_waves={str(continue_waves).lower()}\n")
+                    handle.write(f"task_state={state}\ncontinue_waves={str(continue_waves).lower()}\n"
+                                 f"continue_mode={mode}\nnext_wave={next_wave}\n")
     finally:
         if os.name == "posix":
             signal.setitimer(signal.ITIMER_REAL, 0)

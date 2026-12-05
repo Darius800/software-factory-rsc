@@ -25,6 +25,12 @@ on:
       comment_id:
         type: string
         default: ''
+      wave:
+        type: string
+        default: ''
+      parent_run:
+        type: string
+        default: ''
     outputs:
       operation:
         value: ${{ jobs.route.outputs.operation }}
@@ -87,4 +93,6 @@ jobs:
           FACTORY_PROJECT_ID: ${{ inputs.project }}
           FACTORY_SPEC_KEY: ${{ inputs.spec_key }}
           FACTORY_COMMENT_ID: ${{ inputs.comment_id }}
+          FACTORY_WAVE: ${{ inputs.wave }}
+          FACTORY_PARENT_RUN: ${{ inputs.parent_run }}
         run: python3 -B -m factory_pipeline.intake

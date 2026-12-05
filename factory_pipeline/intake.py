@@ -13,6 +13,7 @@ NUMBER = r"[1-9][0-9]{0,18}"
 CORE_REPO = "example-owner/software-factory"
 PUSH_REF = "refs/heads/feat/factory-final-01"
 SHA = r"[0-9a-f]{40}"
+CONTINUATION_ACTOR = "github-actions[bot]"
 
 
 def parse_push_command(message):
@@ -104,7 +105,15 @@ def main():
         if operation not in ("run", "cancel") or not re.fullmatch(NUMBER, comment):
             raise PipelineError("invalid dispatch operation or authorization ID")
         registration = registered_task(project, spec)
-        if actor != registration.owner or ref not in registration.controller_refs:
+        if actor == CONTINUATION_ACTOR:
+            # An automatic continuation: only a later run wave, triggered by the job
+            # token of a parent run. The stage jobs admit it against the durable ledger.
+            if (operation != "run" or os.environ.get("GITHUB_TRIGGERING_ACTOR") != CONTINUATION_ACTOR
+                    or not re.fullmatch(r"attempt-[23]", os.environ.get("FACTORY_WAVE", ""))
+                    or not re.fullmatch(NUMBER, os.environ.get("FACTORY_PARENT_RUN", ""))
+                    or ref not in registration.controller_refs):
+                raise PipelineError("untrusted continuation dispatch")
+        elif actor != registration.owner or ref not in registration.controller_refs:
             raise PipelineError("untrusted dispatch context")
     else:
         raise PipelineError("unsupported routing event")
