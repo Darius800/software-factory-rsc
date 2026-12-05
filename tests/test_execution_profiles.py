@@ -210,6 +210,110 @@ class ProfileVerdictTests(unittest.TestCase):
         self.assertFalse(orchestration.continue_waves("GREEN_VERIFIED", 1, 3, "strict"))
 
 
+class StatusFragmentAndDriftTests(unittest.TestCase):
+    def register(self, writes, **entry):
+        real = registry._document
+
+        def patched(name):
+            data = real(name)
+            if name == "registry.json":
+                e = data["projects"]["sandbox"]
+                e.update({"execution_profile": "standard", "conventional": {"root": ".", "purposes": ["test"]},
+                          "toolchain": "typescript-vitest", "allowed_write": ["src/**", "tests/**", "docs/**"],
+                          **entry})
+                if e.get("conventional") is None:
+                    e.pop("conventional")
+                b = e["specifications"]["email-normalization"]
+                b.pop("boundary_inputs", None)
+                b.update(test_module="src/email.mts", test_function="normalizeEmail")
+            elif name == "sandbox.json":
+                data["language"] = data["adapter"] = "typescript"
+            elif name == "SBX-0001.json":
+                data["scope"]["write"] = writes
+                data.pop("oracle_target", None)
+                for criterion in data.get("acceptance_criteria", []):
+                    criterion.pop("boundary_input", None)
+            return data
+        with mock.patch.object(registry, "_document", side_effect=patched):
+            return registry.registered_task("sandbox", "email-normalization")
+
+    BASE = ["src/email.mts", "tests/email.test.mts"]
+
+    def test_one_status_fragment_is_allowed_in_the_declared_directory(self):
+        task = self.register(self.BASE + ["docs/status/SBX-0001-r1.md"], status_fragments="docs/status/")
+        self.assertIn("docs/status/SBX-0001-r1.md", task.spec["scope"]["write"])
+
+    def test_status_fragment_refusals(self):
+        for writes, entry, message in (
+            (self.BASE + ["docs/status/a.md"], {}, "explicit source and test"),
+            (self.BASE + ["docs/other/a.md"], {"status_fragments": "docs/status/"}, "explicit source and test"),
+            (self.BASE + ["docs/status/a.md", "docs/status/b.md"], {"status_fragments": "docs/status/"},
+             "at most one status fragment"),
+            (self.BASE + ["docs/status/x/a.md"], {"status_fragments": "docs/status/"}, "explicit source and test"),
+            (self.BASE, {"status_fragments": "../docs/"}, "status fragment directory"),
+            (self.BASE, {"status_fragments": "docs/status/", "execution_profile": "strict",
+                         "conventional": None}, "status fragment directory|conventional|not accredited"),
+        ):
+            with self.subTest(writes=writes, entry=entry), self.assertRaisesRegex(PipelineError, message):
+                self.register(writes, **{k: v for k, v in entry.items() if v is not None})
+
+    def test_base_drift_is_tolerated_only_away_from_the_task(self):
+        from factory_pipeline.cloud import base_drift_refusals
+        spec = {"scope": {"write": ["apps/web/src/shared/status-guard/**"], "read": ["apps/web/src/lib/x.ts"]}}
+        self.assertEqual(base_drift_refusals({"apps/web/src/features/a.ts", "docs/README.md"}, spec, {}), [])
+        for path in ("apps/web/package.json", "pnpm-lock.yaml", "apps/web/package-lock.json", "apps/web/next.config.ts",
+                     "apps/web/tsconfig.json", ".github/workflows/ci.yml", ".factory/registry.json",
+                     "apps/web/src/shared/status-guard/a.ts", "apps/web/src/lib/x.ts"):
+            with self.subTest(path=path):
+                self.assertEqual(base_drift_refusals({path}, spec, {}), [path])
+        self.assertEqual(base_drift_refusals({"secret/x"}, spec, {"protected_paths": ["secret/**"]}), ["secret/x"])
+
+
+class GitTreeTests(unittest.TestCase):
+    """Large bases are fetched with one git request and verified blob by blob."""
+
+    def repo(self, files, mode=None):
+        root = Path(tempfile.mkdtemp(prefix="gittree-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        run = lambda *a: subprocess.run(["git", "-C", str(root), *a], check=True, capture_output=True)
+        run("init", "-q")
+        run("config", "user.email", "t@example.invalid")
+        run("config", "user.name", "t")
+        run("config", "uploadpack.allowReachableSHA1InWant", "true")
+        for path, data in files.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_bytes(data)
+        run("add", "-A")
+        if mode:
+            run("update-index", "--chmod=+x", mode)
+        run("commit", "-q", "-m", "base")
+        sha = run("rev-parse", "HEAD").stdout.decode().strip()
+        tree = run("rev-parse", "HEAD^{tree}").stdout.decode().strip()
+        return root, sha, tree
+
+    def fetch(self, root, sha, tree):
+        from factory_pipeline import cloud
+        api = SimpleNamespace(_token="t", repository="o/p")
+        with mock.patch.object(cloud, "GIT_REMOTE", root.as_uri()):
+            return cloud._git_tree(api, sha, tree)
+
+    def test_exact_tree_is_returned_and_verified(self):
+        from factory_pipeline import changeset
+        files = {"a.txt": b"one\n", "dir/b.ts": b"export const b = 1;\n", "bin.png": bytes(range(256))}
+        root, sha, tree = self.repo(files)
+        got = self.fetch(root, sha, tree)
+        self.assertEqual(got, files)
+        self.assertEqual(changeset.tree_sha(got), tree)
+
+    def test_wrong_tree_and_unsupported_modes_are_refused(self):
+        root, sha, tree = self.repo({"a.txt": b"x\n"})
+        with self.assertRaisesRegex(PipelineError, "tree digest mismatch"):
+            self.fetch(root, sha, "0" * 40)
+        root, sha, tree = self.repo({"run.sh": b"echo\n"}, mode="run.sh")
+        with self.assertRaisesRegex(PipelineError, "unsupported Sandbox tree entry"):
+            self.fetch(root, sha, tree)
+
+
 class ContractTests(unittest.TestCase):
     def test_contract_shape(self):
         self.assertEqual(validate_contract({"root": "apps/web", "purposes": ["test", "build"]}, "typescript"),

@@ -151,7 +151,10 @@ class InvocationTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {**base, "GITHUB_OUTPUT": output}):
                 intake.main()
             self.assertIn("operation=run", Path(output).read_text())
-        for change in ({"FACTORY_OPERATION": "cancel"}, {"FACTORY_WAVE": "attempt-1"}, {"FACTORY_WAVE": ""},
+        with tempfile_output() as output,                 mock.patch.dict(os.environ, {**base, "FACTORY_OPERATION": "schedule", "FACTORY_WAVE": "",
+                                             "GITHUB_OUTPUT": output}):
+            intake.main()                                 # a scheduler pass adds no authority
+        for change in ({"FACTORY_OPERATION": "cancel"}, {"FACTORY_WAVE": "attempt-4"}, {"FACTORY_WAVE": ""},
                        {"FACTORY_PARENT_RUN": "x"}, {"GITHUB_TRIGGERING_ACTOR": "o"},
                        {"GITHUB_REF": "refs/heads/other"}):
             with self.subTest(change=change), tempfile_output() as output, \

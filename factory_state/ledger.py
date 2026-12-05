@@ -351,6 +351,16 @@ class StateBook:
 
         self._update(build, f"factory: claim dispatch of {task_id}")
 
+    def record_resume(self, task_id: str, spec_key: str, comment_id: str, next_wave: str, run_id: str) -> None:
+        """Where a waiting task resumes: read by the review-event relay, which adds no
+        authority (the engine still admits the dispatched wave against this ledger)."""
+        if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", spec_key) or not re.fullmatch(r"[1-9][0-9]*", comment_id)
+                or not re.fullmatch(r"attempt-[23]", next_wave) or not re.fullmatch(r"[1-9][0-9]*", run_id)):
+            raise StateError("invalid resume record")
+        record = {"spec_key": spec_key, "comment_id": comment_id, "next_wave": next_wave, "parent_run": run_id}
+        self._update(lambda files: {f"tasks/{task_id}/dispatch.json": _json(record)},
+                     f"factory: record resume point for {task_id}")
+
     def continuation_runs(self, task_id: str) -> frozenset[str]:
         """Run IDs durably admitted as automatic continuations of this task."""
         prefix = f"tasks/{task_id}/continuations/"

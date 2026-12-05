@@ -1,0 +1,182 @@
+# Software Factory v1.1.0 caller workflow for a PRIVATE project (OPS-02).
+#
+# Copy to .github/workflows/factory.yml on the default branch AND on the
+# control ref (factory-control). Replace REPLACE_WITH_REVIEWED_FULL_SHA
+# everywhere with one reviewed engine SHA, and set the repository variables
+# FACTORY_APP_ID, FACTORY_APP_INSTALLATION_ID, FACTORY_PROJECT (project id),
+# FACTORY_QUEUE_KEY (any queued spec key) and FACTORY_BATCH_COMMENT (the
+# owner's batch grant comment ID), plus the secrets FACTORY_APP_PRIVATE_KEY,
+# CLAUDE_CODE_OAUTH_TOKEN and OPENCODE_API_KEY.
+#
+# Hosted 24/7 without a computer, a VPS or permanent runners:
+# - work starts from events: the owner's dispatch, the end of a wave, a Codex
+#   review on a factory pull request, or a human merge of a factory pull
+#   request. A cheap periodic fallback only dispatches the scheduler.
+# - every automatic dispatch uses the job token (github-actions[bot]) and adds
+#   no authority: the engine admits it against the durable ledger (a
+#   continuation wave of an owner-authorized task, or a scheduler start of a
+#   batch-authorized task), once.
+# - jobs triggered by pull request events run no engine code, check out
+#   nothing and receive no secret; they only dispatch the trusted control ref.
+# Merging stays a human decision. Never use "secrets: inherit".
+name: Software Factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [run, cancel, schedule]
+      project:
+        type: string
+      spec_key:
+        type: string
+      comment_id:
+        type: string
+      wave:
+        type: string
+        default: attempt-1
+      parent_run:
+        type: string
+        default: ''
+  pull_request_review:
+    types: [submitted]
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions: {}
+
+concurrency:
+  group: software-factory-${{ github.event_name == 'workflow_dispatch' && 'work' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  # ---- event relays: no checkout, no secret, no engine code ----------------------------
+  resume-after-review:
+    if: github.event_name == 'pull_request_review' && startsWith(github.event.pull_request.head.ref, 'factory/') && github.event.pull_request.head.repo.full_name == github.repository && endsWith(github.event.review.user.login, '[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch the waiting wave of this task
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          PROJECT: ${{ vars.FACTORY_PROJECT }}
+        run: |
+          set -euo pipefail
+          # factory/<spec-id>-<comment-id>; the ledger states which wave and spec key continue.
+          task="${BRANCH#factory/}"
+          [[ "$task" =~ ^[a-z]{2,6}-[0-9]{4}-[0-9]{1,19}$ ]]
+          git init -q ledger && cd ledger
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" factory-state/ledger
+          TASK=$(echo "$task" | tr 'a-z' 'A-Z' | sed -E 's/^([A-Z]+-[0-9]+)-/\1-/')
+          dispatch=$(git show "FETCH_HEAD:tasks/$TASK/dispatch.json" 2>/dev/null || true)
+          [ -n "$dispatch" ] || { echo "no resumable task"; exit 0; }
+          spec_key=$(jq -r .spec_key <<<"$dispatch"); comment=$(jq -r .comment_id <<<"$dispatch")
+          next=$(jq -r .next_wave <<<"$dispatch"); parent=$(jq -r .parent_run <<<"$dispatch")
+          [[ "$next" =~ ^attempt-[23]$ && "$spec_key" =~ ^[a-z0-9-]{1,80}$ && "$comment" =~ ^[0-9]+$ && "$parent" =~ ^[0-9]+$ ]] || exit 0
+          gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+            -f operation=run -f project="$PROJECT" -f spec_key="$spec_key" -f comment_id="$comment" \
+            -f wave="$next" -f parent_run="$parent"
+
+  schedule-after-merge:
+    if: (github.event_name == 'pull_request' && github.event.pull_request.merged && startsWith(github.event.pull_request.head.ref, 'factory/')) || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch one scheduler pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+            -f operation=schedule -f project="${{ vars.FACTORY_PROJECT }}" -f spec_key="${{ vars.FACTORY_QUEUE_KEY }}" \
+            -f comment_id="${{ vars.FACTORY_BATCH_COMMENT }}" -f parent_run="$GITHUB_RUN_ID"
+
+  # ---- the factory itself (trusted control ref only) -----------------------------------
+  route:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/factory-control' && (github.actor == github.repository_owner || github.actor == 'github-actions[bot]')
+    permissions:
+      contents: read
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-route.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      operation: ${{ inputs.operation }}
+      project: ${{ inputs.project }}
+      spec_key: ${{ inputs.spec_key }}
+      comment_id: ${{ inputs.comment_id }}
+      wave: ${{ inputs.wave }}
+      parent_run: ${{ inputs.parent_run }}
+
+  schedule:
+    needs: route
+    if: needs.route.outputs.operation == 'schedule'
+    permissions:
+      contents: write
+      actions: write
+    uses: Darius800/software-factory-rsc/.github/workflows/factory-stage.yml@REPLACE_WITH_REVIEWED_FULL_SHA
+    with:
+      engine_repository: Darius800/software-factory-rsc
+      engine_sha: REPLACE_WITH_REVIEWED_FULL_SHA
+      project: ${{ needs.route.outputs.project }}
+      spec_key: ${{ needs.route.outputs.spec_key }}
+      comment_id: ${{ needs.route.outputs.comment_id }}
+      wave: ''
+      parent_run: ${{ inputs.parent_run }}
+      app_id: ${{ vars.FACTORY_APP_ID }}
+      installation_id: ${{ vars.FACTORY_APP_INSTALLATION_ID }}
+      stage: schedule
+    secrets:
+      app_key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+
+  # Wave 1 starts with authorize, tester and red; later waves start at the developer.
+  # Stages whose durable state does not match are no-ops, so one layout serves every wave
+  # and profile. Jobs: authorize, tester, red, developer, verify (green + security),
+  # [auditor, only when the profile enables MiMo], conclude (Codex review + final verdict).
+  # The remaining jobs follow the "schedule" job pattern with `needs:` on the previous job,
+  # `wave: ${{ inputs.wave }}`, the stage name changed, and only these secrets:
+  #   authorize (app_key), tester (app_key, opencode), red (app_key),
+  #   developer (app_key, claude), verify (app_key), auditor (app_key, opencode),
+  #   conclude (app_key). Permissions: contents: write, actions: read.
+
+  continue:
+    needs: [route, conclude]
+    if: always() && needs.conclude.outputs.continue_waves == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Continue now (rework) or let the Codex review event resume the task
+        if: needs.conclude.outputs.continue_mode == 'now'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+            -f operation=run -f project="${{ needs.route.outputs.project }}" -f spec_key="${{ needs.route.outputs.spec_key }}" \
+            -f comment_id="${{ needs.route.outputs.comment_id }}" -f wave="${{ needs.conclude.outputs.next_wave }}" \
+            -f parent_run="$GITHUB_RUN_ID"
+
+  next-task:
+    needs: [route, conclude]
+    if: always() && (needs.conclude.outputs.task_state == 'READY_FOR_MERGE' || needs.conclude.outputs.task_state == 'GO')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: Let the scheduler start an independent task while this one awaits merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run factory.yml -R "$GITHUB_REPOSITORY" --ref factory-control \
+            -f operation=schedule -f project="${{ vars.FACTORY_PROJECT }}" -f spec_key="${{ vars.FACTORY_QUEUE_KEY }}" \
+            -f comment_id="${{ vars.FACTORY_BATCH_COMMENT }}" -f parent_run="$GITHUB_RUN_ID"

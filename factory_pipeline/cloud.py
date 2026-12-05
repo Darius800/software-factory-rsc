@@ -69,6 +69,10 @@ STAGES = {
     "final": {"AUDITED"},
 }
 TERMINAL = {"GO", "READY_FOR_MERGE", "BLOCKED", "CANCELLED"}
+# Grouped stage jobs: deterministic stages that share no provider credential
+# and keep the causal TDD order (RED is never grouped with the Developer).
+STAGE_GROUPS = {"verify": ("green", "security"), "conclude": ("review", "final")}
+GROUPS_OF_ROLE = {"green": "verify", "security": "verify", "review": "conclude"}
 # Automatic continuations are dispatched with the job token of an admitted run.
 CONTINUATION_ACTOR = "github-actions[bot]"
 
@@ -83,11 +87,99 @@ def stage_states(profile: str, audit: bool) -> dict:
     return states
 
 
-def _tree(api, spec, *, require_current=True):
-    if require_current and _head(api, spec["base_branch"]) != spec["base_sha"]:
-        raise PipelineError("authorized Sandbox base changed")
+_TREES: dict = {}
+# Above this many files the base tree is fetched with one git request instead of
+# one REST call per blob (installation tokens allow 5000 requests per hour).
+GIT_FETCH_THRESHOLD = 200
+GIT_REMOTE = "https://github.com/{repository}"
+
+
+def _git_tree(api, base_sha, tree_sha):
+    """Fetch the exact base commit with git and verify every blob and the tree digest."""
+    import subprocess
+    import tempfile
+    token = getattr(api, "_token", None)
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha):
+        raise PipelineError("cannot fetch the base tree")
+    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env = {"PATH": "/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "HOME": tempfile.gettempdir()}
+    with tempfile.TemporaryDirectory() as directory:
+        def git(*args, data=None):
+            result = subprocess.run(["git", "-C", directory, *args], input=data, capture_output=True,
+                                    env=env, timeout=600)
+            if result.returncode:
+                raise PipelineError("base tree fetch failed")
+            return result.stdout
+        git("init", "-q")
+        git("-c", f"http.extraheader=AUTHORIZATION: basic {auth}", "fetch", "-q", "--depth", "1",
+            GIT_REMOTE.format(repository=api.repository), base_sha)
+        if git("rev-parse", "FETCH_HEAD^{tree}").decode().strip() != tree_sha:
+            raise PipelineError("Sandbox tree digest mismatch")
+        files, names = {}, []
+        for line in git("ls-tree", "-r", "-z", "FETCH_HEAD").split(b"\0"):
+            if not line:
+                continue
+            meta, path = line.split(b"\t", 1)
+            mode, kind, sha = meta.decode().split()
+            path = path.decode("utf-8")
+            if mode != "100644" or kind != "blob" or not path_is_safe(path):
+                raise PipelineError("unsupported Sandbox tree entry")
+            names.append((path, sha))
+        batch = git("cat-file", "--batch", data="".join(f"{sha}\n" for _, sha in names).encode())
+        offset = 0
+        for path, sha in names:
+            header_end = batch.index(b"\n", offset)
+            got, _, size = batch[offset:header_end].decode().split()
+            data = batch[header_end + 1:header_end + 1 + int(size)]
+            offset = header_end + 1 + int(size) + 1
+            if got != sha or changeset.blob_sha(data) != sha:
+                raise PipelineError("Sandbox blob digest mismatch")
+            files[path] = data
+    return files
+
+
+# FAST/STANDARD tolerate a moving main without a freeze: the task keeps its
+# authorized base only while main's new commits touch neither the task's read
+# or write scope, nor dependency manifests, lockfiles, tool configuration,
+# workflows or the factory registry. Anything else stops the task.
+DRIFT_SENSITIVE = ("**/package.json", "package.json", "**/package-lock.json", "package-lock.json",
+                   "**/pnpm-lock.yaml", "pnpm-lock.yaml", "pnpm-workspace.yaml", "**/tsconfig*.json",
+                   "tsconfig*.json", "**/*.config.*", "*.config.*", ".github/**", ".factory/**")
+
+
+def base_drift_refusals(changed, spec, project):
+    """Paths among main's new changes that the authorized base cannot ignore."""
+    from factory_governance.policy import path_matches
+    patterns = (*spec["scope"]["write"], *spec["scope"]["read"], *project.get("protected_paths", ()),
+                *DRIFT_SENSITIVE)
+    return sorted(path for path in changed if any(path_matches(pattern, path) for pattern in patterns))
+
+
+def _tree(api, spec, *, require_current=True, drift_project=None):
+    head = _head(api, spec["base_branch"]) if require_current else spec["base_sha"]
+    if head != spec["base_sha"]:
+        if drift_project is None:
+            raise PipelineError("authorized Sandbox base changed")
+        compare = _object(api, "GET", f"compare/{spec['base_sha']}...{head}", 200)
+        files = compare.get("files")
+        if (compare.get("status") != "ahead" or compare.get("merge_base_commit", {}).get("sha") != spec["base_sha"]
+                or not isinstance(files, list) or len(files) >= 300):
+            raise PipelineError("authorized base changed in a way that cannot be revalidated")
+        changed = {row.get("filename") for row in files} | {row.get("previous_filename") for row in files
+                                                            if row.get("previous_filename")}
+        refused = base_drift_refusals(changed, spec, drift_project)
+        if refused:
+            raise PipelineError("main changed paths this task depends on", refused[:20])
     tree = _object(api, "GET", f"git/commits/{spec['base_sha']}", 200)["tree"]["sha"]
+    if tree in _TREES:
+        return dict(_TREES[tree])
     entries = _object(api, "GET", f"git/trees/{tree}?recursive=1", 200)
+    if entries.get("truncated") or sum(e["type"] == "blob" for e in entries["tree"]) > GIT_FETCH_THRESHOLD:
+        files = _git_tree(api, spec["base_sha"], tree)
+        if changeset.tree_sha(files) != tree:
+            raise PipelineError("Sandbox tree digest mismatch")
+        _TREES[tree] = files
+        return dict(files)
     if entries.get("truncated"):
         raise PipelineError("Sandbox tree truncated")
     files = {}
@@ -106,7 +198,8 @@ def _tree(api, spec, *, require_current=True):
         files[path] = data
     if changeset.tree_sha(files) != tree:
         raise PipelineError("Sandbox tree digest mismatch")
-    return files
+    _TREES[tree] = files
+    return dict(files)
 
 
 def _materialize(tree, root):
@@ -733,7 +826,11 @@ def _developer(ctx, task):
                          + (" TypeScript contract: erasable syntax only (no enum, namespace or parameter "
                             "properties); export only named functions; import local modules by relative path with "
                             "their extension; no package or Node built-in imports; code must pass tsc --strict."
-                            if ctx.project.get("language") == "typescript" else ""), encoding="utf-8")
+                            if ctx.project.get("language") == "typescript" else "")
+                         + (" One implementation path is a Markdown status fragment: write it in Spanish as the "
+                            "project's AGENTS.md requires (date, task ID and revision, base SHA, modules and states, "
+                            "evidence actually observed, limits); never claim checks that did not run."
+                            if any(path.endswith(".md") for path in paths) else ""), encoding="utf-8")
         command = claude_command(cli, str(rules), "claude-sonnet-5-5", tools="")
         response = run_claude(command + ["--max-turns", "1"], work, key, prompt, timeout=300)
     files = developer_context.complete_files(_answer(_developer_result(response), key), paths, prior, key)
@@ -954,7 +1051,9 @@ def _review(ctx, api, task, *, publish=True, automatic=False):
             "PENDING", "no Codex review state yet",
         )):
             _request_review(ctx, api, task, pr["number"])
-        for _ in range(8):
+        # STRICT keeps its bounded wait. FAST and STANDARD defer at once: the Codex
+        # review event resumes the task, so no runner is billed while waiting.
+        for _ in range(8 if ctx.execution_profile == "strict" else 0):
             if verdict["status"] not in ("PENDING", "STALE"):
                 break
             time.sleep(15)
@@ -1212,9 +1311,12 @@ def _prove_evidence(core, ctx, task, registered):
             run_cache[key] = source["head_sha"], jobs["jobs"]
         sha, jobs = run_cache[key]
         role = expected.get(run["job"])
+        # Grouped jobs (fewer runners): green+security run as "verify", review+final as "conclude".
+        group = GROUPS_OF_ROLE.get(role)
         name = producer.get("runner")
         if (sha != producer.get("core_sha") or not role or not isinstance(name, str)
-                or name not in {role, *(f"attempt-{number}-{role}" for number in range(1, 4))}):
+                or name not in {variant for runner in (role, group) if runner
+                                for variant in (runner, *(f"attempt-{n}-{runner}" for n in range(1, 4)))}):
             raise PipelineError("evidence runtime or stage does not match")
         runners = [job for job in jobs if job["name"].split(" / ")[-1] == name]
         if len(runners) != 1 or not any(
@@ -1395,7 +1497,8 @@ def run(core, api, stage, comment_id, registered, continuation=None):
                 book.claim_dispatch(task_id, os.environ.get("FACTORY_SPEC_KEY", ""), digest(delegation.grant),
                                     run_id, continuation["parent"])
             admit = _hosted_budget(core, ctx, delegation.grant if delegation else None)
-            ctx.base_tree = _tree(api, spec)
+            ctx.base_tree = _tree(api, spec, drift_project=None if registered.execution_profile == "strict"
+                                  else project)
             pipeline.validate_target(project, spec, ctx.base_tree)
             def authorize(staged):
                 stage_ctx = replace(ctx, book=staged, log=[])
@@ -1481,7 +1584,7 @@ def run(core, api, stage, comment_id, registered, continuation=None):
     if not ctx.authority.verify(auth).authenticated:
         raise PipelineError("hosted stage lacks authenticated authority")
     admit(book)
-    ctx.base_tree = _tree(api, spec)
+    ctx.base_tree = _tree(api, spec, drift_project=None if registered.execution_profile == "strict" else project)
     mode, review_model = _reviewer_mode(core, registered) if stage in ("review", "final") else ("codex", "")
     if stage == "final":
         task = pipeline._load(ctx)
@@ -1614,11 +1717,12 @@ def main():
         continuation = None                     # the scheduler adds no authority of its own
     stage = os.environ["FACTORY_STAGE"]
     comment_id = os.environ["FACTORY_PILOT_COMMENT_ID"]
-    if stage != "probe" and (stage not in {"authorize", "cancel", "schedule", *STAGES}
+    if stage != "probe" and (stage not in {"authorize", "cancel", "schedule", *STAGES, *STAGE_GROUPS}
                              or not re.fullmatch(r"[1-9][0-9]*", comment_id)):
         raise PipelineError("invalid pilot stage or authorization comment ID")
     try:
-        api = installation_api(pull_requests=stage in ("review", "probe"), review_read=stage == "final",
+        api = installation_api(pull_requests=stage in ("review", "probe", "conclude"),
+                               review_read=stage in ("final", "conclude"),
                                repository=registered.project["repository"],
                                installation_variable=registered.installation_variable)
     except PipelineError as exc:
@@ -1636,8 +1740,18 @@ def main():
             # engine repository with a separate client; state stays in the project.
             engine = GitHubAPI(token, context.engine_repository) if context.mode == "project" else core
             _DEPLOYMENT.set((context, engine))
-            state = (schedule(core, api, registered, comment_id, os.environ["GITHUB_RUN_ID"])
-                     if stage == "schedule" else run(core, api, stage, comment_id, registered, continuation))
+            if stage == "schedule":
+                state = schedule(core, api, registered, comment_id, os.environ["GITHUB_RUN_ID"])
+            elif stage in STAGE_GROUPS:
+                # One runner advances consecutive stages; each still checks its own state,
+                # authority, budget and evidence exactly as a separate job would.
+                for part in STAGE_GROUPS[stage]:
+                    if part == "review" and _reviewer_mode(core, registered)[0] != "codex":
+                        raise PipelineError("grouped review requires the Codex reviewer (no provider credential)")
+                    state = run(core, api, part, comment_id, registered, continuation)
+                stage = STAGE_GROUPS[stage][-1]
+            else:
+                state = run(core, api, stage, comment_id, registered, continuation)
             print("Factory stage:", state)
             if stage == "final" and state not in {
                 "GO", "READY_FOR_MERGE", "REWORK_REQUIRED", "BLOCKED", "CANCELLED", "SECURITY_VERIFIED",
@@ -1647,7 +1761,7 @@ def main():
             output = os.environ.get("GITHUB_OUTPUT")
             if output:
                 runner = os.environ.get("FACTORY_RUNNER", "")
-                wave = re.fullmatch(r"attempt-([1-3])-final", runner)
+                wave = re.fullmatch(r"attempt-([1-3])-(?:final|conclude)", runner)
                 continue_waves = (orchestration.continue_waves(
                     state, int(wave.group(1)), MAX_WAVES[registered.execution_profile],
                     registered.execution_profile) if wave else False)
@@ -1655,6 +1769,11 @@ def main():
                 # for the exact-candidate Codex review event, with no runner waiting.
                 mode = ("" if not continue_waves else "now" if state == "REWORK_REQUIRED" else "on_review")
                 next_wave = f"attempt-{int(wave.group(1)) + 1}" if continue_waves else ""
+                if continue_waves:
+                    book = (project_state_book(core, registered.project["repository"])
+                            if context.mode == "project" else core_state_book(core, registered.project["repository"]))
+                    book.record_resume(f"{registered.spec['spec_id']}-{comment_id}", os.environ["FACTORY_SPEC_KEY"],
+                                       comment_id, next_wave, os.environ["GITHUB_RUN_ID"])
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"task_state={state}\ncontinue_waves={str(continue_waves).lower()}\n"
                                  f"continue_mode={mode}\nnext_wave={next_wave}\n")

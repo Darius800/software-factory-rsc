@@ -181,7 +181,11 @@ def registered_task(project_id: str, spec_key: str) -> RegisteredTask:
                                   tuple(allowed), entry.get("reviewer_accreditation"), pilot, profile,
                                   conventional, audit)
     registration.validate_scope(spec)
-    validate_binding(spec, binding, project["language"])
+    fragments_dir = entry.get("status_fragments") if profile != "strict" else None
+    if "status_fragments" in entry and (profile == "strict" or not isinstance(fragments_dir, str)
+                                        or not re.fullmatch(r"(?:[A-Za-z0-9_-]+/){1,6}", fragments_dir)):
+        raise PipelineError("invalid status fragment directory")
+    validate_binding(spec, binding, project["language"], fragments_dir)
     validate_target(project, spec)
     return registration
 
@@ -240,7 +244,7 @@ def reviewed_java_pins(spec, binding, toolchain):
     return pins
 
 
-def validate_binding(spec: dict, binding: dict, language="python") -> None:
+def validate_binding(spec: dict, binding: dict, language="python", status_fragments: str | None = None) -> None:
     """Constrain the reviewed function-oracle execution contract."""
     if (not isinstance(binding, dict) or set(binding) - {"path", "test_module", "test_function", "boundary_inputs", "java_dependencies", "java_native", "native_packages", "regression_include"}
             or not {"path", "test_module", "test_function"} <= set(binding)):
@@ -269,9 +273,14 @@ def validate_binding(spec: dict, binding: dict, language="python") -> None:
             or not any(is_test_path(path) and path.endswith(extensions) and not any(c in path for c in "*?")
                        for path in writes)):
         raise PipelineError("oracle target or independent test path not in exact write scope")
-    if language != "python" and any(not path.endswith(extensions) or any(c in path for c in "*?")
-                                    or "node_modules" in path.split("/")
-                                    or any(part.startswith(".") for part in path.split("/"))
+    fragments = [path for path in writes if status_fragments and path.startswith(status_fragments)
+                 and path.endswith(".md") and "/" not in path[len(status_fragments):]]
+    if len(fragments) > 1:
+        raise PipelineError("a task writes at most one status fragment")
+    if language != "python" and any(path not in fragments and (
+                                        not path.endswith(extensions) or any(c in path for c in "*?")
+                                        or "node_modules" in path.split("/")
+                                        or any(part.startswith(".") for part in path.split("/")))
                                     for path in writes):
         raise PipelineError("non-Python task may only change explicit source and test files")
     if language in ("javascript", "typescript") and any(CONFIG_NAMES.fullmatch(path.split("/")[-1])

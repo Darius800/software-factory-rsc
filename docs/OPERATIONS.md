@@ -103,6 +103,106 @@ reviewed Core change. The change must bind the toolchain to one project,
 repository and specification. Reusing a specification identifier elsewhere
 admits nothing.
 
+### Stages and verdict per profile
+
+| Profile | Stages | Verdict |
+| --- | --- | --- |
+| `fast` | Tester, RED, Developer, GREEN with regression, Codex review | `READY_FOR_MERGE` |
+| `standard` | as `fast`, plus DevSecOps (gitleaks, semgrep, osv-scanner) before review; the Auditor (MiMo) only with `"auditor": true` | `READY_FOR_MERGE` |
+| `strict` | the full v1.0.0 pipeline, including the mandatory Auditor | `GO` |
+
+`READY_FOR_MERGE` is never a STRICT `GO`. Both verdicts release the
+repository lock and wait for a human merge.
+
+In `fast` and `standard` the review does not poll Codex: it defers at once,
+and the Codex review event resumes the task.
+
+## Automatic continuation, scheduler and batch authorization (v1.1.0)
+
+### Trust root
+
+The trust root is always the owner's durable authorization in the ledger.
+Automatic dispatches run as `github-actions[bot]` with the job token. They add
+no authority: the engine admits each one against the ledger, exactly once.
+
+### Continuation of a task
+
+A continuation is a later wave of an owner-authorized task. One CAS record per
+wave (`tasks/<id>/continuations/<wave>.json`) binds it to:
+
+- its parent run, which must be a run of the same task;
+- the task's live authorization and lock;
+- its durable follow-up state;
+- the profile's wave budget.
+
+The ledger refuses replays, duplicate dispatches, out-of-order waves and
+foreign parents. Evidence from a bot run is trusted only when the ledger
+admitted that run.
+
+When a wave ends, the engine outputs `continue_mode`:
+
+- `now` for rework: the caller dispatches the next wave immediately.
+- `on_review` while waiting for Codex: the review event dispatches it.
+
+The resume point is recorded in `tasks/<id>/dispatch.json`.
+
+### Batch authorization
+
+A batch is a `factory-delegation/v1` grant with two optional fields:
+
+- `specs`: each task with its content digest, excluding `base_sha`. A base
+  change is revalidated, not reauthorized.
+- `issue`: the queue issue that hosts the grant.
+
+The existing delegation controls apply unchanged: per-task, batch and project
+budgets, expiry (up to 30 days) and revocation.
+
+### Task Scheduler
+
+The queue is `.factory/queue.json` on the control ref, with priorities and
+dependencies. The `schedule` stage uses no provider credential.
+
+**How a task starts.** The stage starts at most one eligible batch task:
+
+- it reserves the start once in the ledger (`scheduler/dispatched/<id>.json`);
+- it dispatches the task run;
+- that run claims the reservation at authorization, as wave 1.
+
+**Eligibility.**
+
+- A task starts only after its dependencies are merged.
+- While other tasks await merge, an independent task may start only if its
+  write scope cannot overlap theirs.
+
+**Stop conditions.** The scheduler stops on a paused queue, a `BLOCKED` task,
+an expired or revoked grant, or an exhausted budget.
+
+**When it runs.** Scheduler passes are triggered by a human merge of a
+factory pull request, by a task reaching its verdict, and by a 6-hourly
+fallback.
+
+### Hosted operation and GitHub Actions use
+
+`docs/templates/factory-project-v1.1.yml` runs everything on GitHub-hosted
+runners, with no permanent runner, computer or VPS.
+
+**Fewer runners.**
+
+- Deterministic stages are grouped: `verify` runs green and security;
+  `conclude` runs Codex review and final.
+- RED is never grouped with the Developer. Provider credentials stay in their
+  own jobs.
+
+**Event relays.** The relays for review, merge and cron check out nothing,
+receive no secret and only dispatch the trusted control ref.
+
+**Measured baseline (v1.0.0).** The SBX-0002 GO used 17 jobs and 26 billed
+minutes. 237 s of that was one runner waiting for Codex.
+
+**Expected with the v1.1.0 layout and STANDARD without the Auditor.** About
+15 billed minutes for the same task. The real figure must be measured on the
+first hosted v1.1.0 pilot.
+
 ## Incident and unknown outcome recovery
 
 Re-run only `GET` calls after bounded transient transport failures. Never
