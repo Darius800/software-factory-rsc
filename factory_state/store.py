@@ -217,6 +217,18 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Above this many unread blobs, a snapshot reads them with one git fetch of the state
+# commit instead of one REST call per blob. Hosted simulation run 47574173874: per-blob
+# reads exhausted the job token's hourly REST budget (HTTP 403, core 5000/5000) after
+# about 60 stage jobs on a 102-file ledger. The REST path stays the fallback.
+GIT_BLOB_THRESHOLD = 20
+GIT_REMOTE = "https://github.com/{repository}"
+
+
+def _blob_sha(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
 class GitHubRefStore:
     def __init__(self, api: Any, ref: str = "refs/heads/factory-state"):
         if not ref.startswith("refs/heads/"):
@@ -241,6 +253,9 @@ class GitHubRefStore:
         tree = self._ok(*self.api.request("GET", f"git/trees/{commit['tree']['sha']}?recursive=1"), "get tree")
         if tree.get("truncated"):
             raise StateError("state tree truncated; refuse partial read")
+        wanted = [e["sha"] for e in tree["tree"] if e["type"] == "blob" and e["sha"] not in self._blobs]
+        if len(wanted) >= GIT_BLOB_THRESHOLD:
+            self._blobs.update(self._git_blobs(head, wanted))
         files = {}
         for e in tree["tree"]:
             if e["type"] == "tree":
@@ -256,6 +271,46 @@ class GitHubRefStore:
         self._snapshot = Snapshot(head, dict(files))
         return Snapshot(head, files)
 
+
+    def _git_blobs(self, head: str, wanted: list[str]) -> dict[str, bytes]:
+        """Blobs of the state commit through one git fetch; each verified by its object ID.
+        Any failure returns what was verified so far, and the REST path reads the rest."""
+        import base64
+        import tempfile
+        token, repository = getattr(self.api, "_token", None), getattr(self.api, "repository", "")
+        if (not isinstance(token, str) or not token or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)):
+            return {}
+        auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env = {"PATH": os.environ.get("PATH", ""), "GIT_TERMINAL_PROMPT": "0", "HOME": tempfile.gettempdir()}
+        found: dict[str, bytes] = {}
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                def git(*args, data=None):
+                    result = subprocess.run(["git", "-C", directory, *args], input=data, capture_output=True,
+                                            env=env, timeout=300)
+                    if result.returncode:
+                        raise OSError("git failed")
+                    return result.stdout
+                git("init", "-q")
+                git("-c", f"http.extraheader=AUTHORIZATION: basic {auth}", "fetch", "-q", "--depth", "1",
+                    GIT_REMOTE.format(repository=repository), head)
+                batch = git("cat-file", "--batch", data="".join(f"{sha}\n" for sha in wanted).encode())
+            offset = 0
+            while offset < len(batch):
+                end = batch.index(b"\n", offset)
+                header = batch[offset:end].decode().split()
+                if len(header) != 3:                        # "<sha> missing"
+                    offset = end + 1
+                    continue
+                sha, kind, size = header[0], header[1], int(header[2])
+                data = batch[end + 1:end + 1 + size]
+                offset = end + 1 + size + 1
+                if kind == "blob" and sha in wanted and _blob_sha(data) == sha:
+                    found[sha] = data
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+            return found
+        return found
     def commit(self, expected_head: str | None, changes: dict[str, bytes | None], message: str) -> str:
         import base64
         _check_changes(changes)
