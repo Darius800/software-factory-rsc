@@ -106,7 +106,8 @@ jobs:
           git checkout -q FETCH_HEAD -- .factory
           test -d .factory && test ! -L .factory
       - name: Install pinned scanners
-        if: inputs.stage == 'security'
+        # "verify" groups GREEN and security in one job (v1.1.0).
+        if: inputs.stage == 'security' || inputs.stage == 'verify'
         working-directory: engine
         run: python3 -B -m factory_security.tools install "$RUNNER_TEMP/secbin"
       - name: Install pinned Developer provider

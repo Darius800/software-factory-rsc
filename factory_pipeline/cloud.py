@@ -1403,8 +1403,10 @@ def advance_cloud_stage(ctx, stage, mode, **callbacks):
     evidence. Subsequent developer/green/security jobs are state-gated
     no-ops until the exact candidate receives a terminal review.
     """
+    # "conclude" groups review and final in one job (v1.1.0); the deferral applies to both runners.
     can_defer = (stage == "review" and mode == "codex"
-                 and ctx.runner in ("attempt-1-review", "attempt-2-review"))
+                 and ctx.runner in ("attempt-1-review", "attempt-2-review",
+                                    "attempt-1-conclude", "attempt-2-conclude"))
     before = pipeline._load(ctx) if can_defer else None
     try:
         return advance(ctx, **callbacks)
@@ -1874,7 +1876,8 @@ if __name__ == "__main__":
             status = next((detail[5:] for detail in exc.errors if re.fullmatch(r"HTTP [45][0-9]{2}", detail)), None)
             if status is not None:
                 diagnostic = {**diagnostic, "http_status": int(status)}
-        record = {"stage": stage if stage in {"authorize", "cancel", "probe", *STAGES} else "unknown",
+        record = {"stage": stage if stage in {"authorize", "cancel", "probe", "schedule", *STAGES, *STAGE_GROUPS}
+                  else "unknown",
                   **diagnostic}
         print(canonical_bytes(record).decode(), file=sys.stderr)
         sys.exit(1)

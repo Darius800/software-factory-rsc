@@ -111,3 +111,64 @@ class DispatchPermissionTests(unittest.TestCase):
                     mock.patch.object(cloud, "installation_api", side_effect=RuntimeError("reached credentials")), \
                     self.assertRaisesRegex((PipelineError, RuntimeError), outcome):
                 cloud.main()
+
+
+class GroupedStageContractTests(unittest.TestCase):
+    """v1.1.0 grouped jobs (verify = green + security, conclude = review + final) must get
+    everything each member stage gets as a separate job.
+
+    Hosted pilot defect (Sandbox run 47562224587): the scanner installation step ran only
+    for stage "security", so the grouped "verify" job reached the security stage without
+    scanners. A second defect of the same class: the Codex review deferral recognised only
+    the "review" runners, not the grouped "conclude" runners.
+    """
+
+    SETUP_FOR = {"security": "Install pinned scanners", "developer": "Install pinned Developer provider"}
+
+    def stage_conditions(self):
+        text = (ENGINE / "factory-stage.yml").read_text(encoding="utf-8")
+        steps = re.findall(r"- name: ([^\n]+)\n((?:        [^\n]*\n)*)", text)
+        conditions = {}
+        for name, body in steps:
+            found = re.search(r"\n?        if: ([^\n]+)", "\n" + body)
+            if found:
+                conditions[name.strip()] = set(re.findall(r"inputs\.stage == '([a-z]+)'", found.group(1)))
+        return conditions
+
+    def test_every_job_stage_gets_the_setup_of_each_member(self):
+        from factory_pipeline.cloud import STAGE_GROUPS, STAGES
+        conditions = self.stage_conditions()
+        for setup in self.SETUP_FOR.values():
+            self.assertIn(setup, conditions)
+        for job_stage in (*STAGES, *STAGE_GROUPS):
+            members = STAGE_GROUPS.get(job_stage, (job_stage,))
+            for member in members:
+                setup = self.SETUP_FOR.get(member)
+                if setup:
+                    with self.subTest(job=job_stage, member=member):
+                        self.assertIn(job_stage, conditions[setup])
+
+    def test_template_jobs_use_only_stages_the_engine_runs(self):
+        from factory_pipeline.cloud import STAGE_GROUPS, STAGES
+        stages = set(re.findall(r"\n      stage: ([a-z]+)\n", TEMPLATE.read_text(encoding="utf-8")))
+        self.assertEqual(stages, {"cancel", "authorize", "tester", "red", "developer", "verify", "conclude"})
+        self.assertLessEqual(stages - {"cancel", "authorize"}, set(STAGES) | set(STAGE_GROUPS))
+
+    def test_codex_deferral_applies_to_review_and_conclude_runners(self):
+        from unittest import mock
+        from factory_pipeline import StageFailure, cloud
+        before = type("Task", (), {"state": "SECURITY_VERIFIED", "candidate_sha": "c" * 40})()
+        for runner, deferred in (("attempt-1-review", True), ("attempt-2-review", True),
+                                 ("attempt-1-conclude", True), ("attempt-2-conclude", True),
+                                 ("attempt-3-conclude", False), ("attempt-1-verify", False)):
+            ctx = type("Ctx", (), {"runner": runner})()
+            failure = StageFailure("codex_review_pending", "unknown", "pending")
+            with self.subTest(runner=runner), \
+                    mock.patch.object(cloud.pipeline, "_load", return_value=before), \
+                    mock.patch.object(cloud, "_review_authority"), \
+                    mock.patch.object(cloud, "advance", side_effect=failure):
+                if deferred:
+                    self.assertIs(cloud.advance_cloud_stage(ctx, "review", "codex"), before)
+                else:
+                    with self.assertRaises(StageFailure):
+                        cloud.advance_cloud_stage(ctx, "review", "codex")
