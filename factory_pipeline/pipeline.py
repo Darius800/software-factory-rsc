@@ -95,6 +95,8 @@ class Context:
     check_budget: Callable[[], None] = lambda: None
     inference_limit: int | None = None
     call_key: str | None = None
+    execution_profile: str = "strict"
+    audit_enabled: bool = True
 
     def producer(self, job: str) -> dict:
         return {"run_id": self.run["id"], "job": job,
@@ -102,7 +104,8 @@ class Context:
 
     def engine(self, ledger=None) -> GovernanceEngine:
         return GovernanceEngine(self.project, self.spec, self.authority,
-                                self.provenance or StoreProvenance(self.book, self.task_id), ledger)
+                                self.provenance or StoreProvenance(self.book, self.task_id), ledger,
+                                self.execution_profile, self.audit_enabled)
 
     def agent(self, role: str) -> str:
         return next(a["identity"] for a in self.project["agents"] if a["role"] == role)
@@ -379,7 +382,7 @@ def audit(ctx: Context, verdict: dict) -> Task:
 
 def verdict(ctx: Context) -> Task:
     before = _load(ctx)
-    return _save(ctx, before, ctx.engine().go(before))
+    return _save(ctx, before, ctx.engine().verdict(before))
 
 
 def cancel(ctx: Context, reason: str) -> Task:
@@ -395,7 +398,10 @@ def cancel(ctx: Context, reason: str) -> Task:
 def publication_plan(ctx: Context) -> dict:
     """Rebuild the candidate commit chain from validated changesets; the publisher must reproduce these SHAs."""
     task = _load(ctx)
-    if task.state not in ("SECURITY_VERIFIED", "REVIEWED", "AUDITED", "GO"):
+    allowed = ("SECURITY_VERIFIED", "REVIEWED", "AUDITED", "GO", "READY_FOR_MERGE")
+    if ctx.execution_profile == "fast":
+        allowed += ("GREEN_VERIFIED",)              # FAST has no security stage before review
+    if task.state not in allowed:
         raise PipelineError("publication only after the security gate", [task.state])
     ts = _timestamp(ctx, task)
     tests_tree = cs.apply(ctx.base_tree, _artifact(ctx, "tests_changeset.json"))

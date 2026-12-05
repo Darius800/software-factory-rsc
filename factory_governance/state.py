@@ -22,7 +22,7 @@ from factory_governance.spec import scope_fingerprint, validate_spec
 STATES = (
     "DRAFT", "SPEC_VALIDATED", "AUTHORIZED", "TESTS_GENERATED", "RED_VERIFIED",
     "IMPLEMENTED", "GREEN_VERIFIED", "SECURITY_VERIFIED", "REVIEWED", "AUDITED",
-    "GO", "MERGED", "REWORK_REQUIRED", "BLOCKED", "CANCELLED",
+    "GO", "MERGED", "REWORK_REQUIRED", "BLOCKED", "CANCELLED", "READY_FOR_MERGE",
 )
 TERMINAL = ("MERGED",)
 REAUTHORIZABLE = ("CANCELLED", "BLOCKED")
@@ -35,11 +35,15 @@ TRANSITIONS: dict[str, tuple[str, ...]] = {
     "TESTS_GENERATED": ("RED_VERIFIED", "BLOCKED"),
     "RED_VERIFIED": ("IMPLEMENTED",),
     "IMPLEMENTED": ("GREEN_VERIFIED", "REWORK_REQUIRED", "BLOCKED"),
-    "GREEN_VERIFIED": ("SECURITY_VERIFIED", "REWORK_REQUIRED", "BLOCKED"),
+    # GREEN_VERIFIED -> REVIEWED and the READY_FOR_MERGE edges exist only for the
+    # FAST and STANDARD execution profiles; the engine methods select the edge
+    # by profile, so a STRICT engine can never take them.
+    "GREEN_VERIFIED": ("SECURITY_VERIFIED", "REVIEWED", "REWORK_REQUIRED", "BLOCKED"),
     "SECURITY_VERIFIED": ("REVIEWED", "REWORK_REQUIRED", "BLOCKED"),
-    "REVIEWED": ("AUDITED", "REWORK_REQUIRED", "BLOCKED"),
-    "AUDITED": ("GO",),
+    "REVIEWED": ("AUDITED", "READY_FOR_MERGE", "REWORK_REQUIRED", "BLOCKED"),
+    "AUDITED": ("GO", "READY_FOR_MERGE"),
     "GO": ("MERGED",),
+    "READY_FOR_MERGE": ("MERGED",),
     "REWORK_REQUIRED": ("IMPLEMENTED", "BLOCKED"),
     "BLOCKED": ("AUTHORIZED",),
     "CANCELLED": ("AUTHORIZED",),
@@ -50,6 +54,12 @@ for _s in STATES:
         TRANSITIONS[_s] = TRANSITIONS[_s] + ("CANCELLED",)
 
 _GATED = ("GREEN_VERIFIED", "SECURITY_VERIFIED", "REVIEWED", "AUDITED")
+EXECUTION_PROFILES = ("fast", "standard", "strict")
+# Evidence a FAST or STANDARD candidate needs before READY_FOR_MERGE (gated stages).
+PROFILE_VALIDATIONS = {
+    "fast": ("green_tests", "regression", "review"),
+    "standard": ("green_tests", "regression", "gitleaks", "semgrep", "osv_scanner", "review"),
+}
 
 
 # Kinds produced by mandatory security scanners but gated at another stage (see _stage).
@@ -84,10 +94,16 @@ class GovernanceEngine:
     authority: AuthorityVerifier
     provenance: ProvenanceVerifier
     ledger: NonceLedger
+    execution_profile: str = "strict"
+    audit_enabled: bool = True
     project_digest: str = field(init=False)
     spec_digest: str = field(init=False)
 
     def __post_init__(self) -> None:
+        if (self.execution_profile not in EXECUTION_PROFILES or type(self.audit_enabled) is not bool
+                or (self.execution_profile == "strict" and not self.audit_enabled)
+                or (self.execution_profile == "fast" and self.audit_enabled)):
+            raise GovernanceError("invalid execution profile", [str(self.execution_profile)])
         validate_project(self.project)
         self.project_digest = digest(self.project)
         self.spec_digest = validate_spec(self.spec, self.project)
@@ -253,16 +269,39 @@ class GovernanceEngine:
         return self._stage(task, records, "GREEN_VERIFIED", "IMPLEMENTED")
 
     def verify_security(self, task: Task, records: list[dict[str, Any]]) -> Task:
+        if self.execution_profile == "fast":
+            raise GovernanceError("FAST profile has no security stage", [])
         return self._stage(task, records, "SECURITY_VERIFIED", "GREEN_VERIFIED")
 
     def review(self, task: Task, records: list[dict[str, Any]]) -> Task:
-        return self._stage(task, records, "REVIEWED", "SECURITY_VERIFIED")
+        prev = "GREEN_VERIFIED" if self.execution_profile == "fast" else "SECURITY_VERIFIED"
+        return self._stage(task, records, "REVIEWED", prev)
 
     def audit(self, task: Task, records: list[dict[str, Any]]) -> Task:
+        if not self.audit_enabled:
+            raise GovernanceError("audit disabled for this execution profile", [])
         return self._stage(task, records, "AUDITED", "REVIEWED")
+
+    def verdict(self, task: Task) -> Task:
+        return self.go(task) if self.execution_profile == "strict" else self.ready_for_merge(task)
+
+    def ready_for_merge(self, task: Task) -> Task:
+        """FAST/STANDARD verdict: profile gates passed; never equivalent to a STRICT GO."""
+        if self.execution_profile == "strict":
+            raise GovernanceError("STRICT tasks end in GO", [])
+        self._require(task, "AUDITED" if self.audit_enabled else "REVIEWED")
+        have = {(kind, cand) for stage, kind, cand, _ in task.accepted if stage in _GATED}
+        kinds = PROFILE_VALIDATIONS[self.execution_profile] + (("audit",) if self.audit_enabled else ())
+        missing = sorted(k for k in kinds if (k, task.candidate_sha) not in have)
+        if missing:
+            raise GovernanceError("profile validations missing for current candidate", missing)
+        return self._move(task, "READY_FOR_MERGE",
+                          f"{self.execution_profile} profile gates passed; awaiting human merge")
 
     def go(self, task: Task) -> Task:
         """Factory verdict. Re-checks that every required validation passed for the current candidate."""
+        if self.execution_profile != "strict":
+            raise GovernanceError("only STRICT tasks reach GO", [])
         self._require(task, "AUDITED")
         have = {(kind, cand) for stage, kind, cand, _ in task.accepted if stage in _GATED}
         missing = sorted(k for k in self.project["required_validations"]
@@ -273,7 +312,7 @@ class GovernanceEngine:
 
     def observe_merge(self, task: Task, ev: dict[str, Any]) -> Task:
         """Record a verified human merge. This component never merges."""
-        self._require(task, "GO")
+        self._require(task, "GO", "READY_FOR_MERGE")
         if ev.get("kind") != "merge_observation":
             raise GovernanceError("expected merge_observation evidence", [])
         [(d, r)] = self._accept(task, [ev], task.candidate_sha or "")

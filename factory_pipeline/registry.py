@@ -82,6 +82,7 @@ class RegisteredTask:
     accreditation_pilot: bool = False
     execution_profile: str = "strict"
     conventional: dict | None = None
+    audit_enabled: bool = True
 
     def validate_scope(self, spec: dict) -> None:
         validate_spec(spec, self.project)
@@ -103,7 +104,8 @@ class RegisteredTask:
                 "toolchain": self.toolchain, "allowed_write": list(self.allowed_write), "tester": self.tester,
                 "reviewer_accreditation": self.reviewer_accreditation,
                 **({"accreditation_pilot": True} if self.accreditation_pilot else {}),
-                **({"execution_profile": self.execution_profile, "conventional": self.conventional}
+                **({"execution_profile": self.execution_profile, "conventional": self.conventional,
+                    "auditor": self.audit_enabled}
                    if self.execution_profile != "strict" else {})}
 
 
@@ -146,6 +148,10 @@ def registered_task(project_id: str, spec_key: str) -> RegisteredTask:
     if type(pilot) is not bool:
         raise PipelineError("invalid accreditation pilot flag")
     conventional = None
+    # The Auditor (MiMo) is mandatory in STRICT, never used in FAST, and opt-in in STANDARD.
+    audit = entry.get("auditor", profile != "fast" and profile == "strict")
+    if type(audit) is not bool or (profile == "strict" and not audit) or (profile == "fast" and audit):
+        raise PipelineError("invalid Auditor setting for the execution profile")
     if profile != "strict":
         # FAST/STANDARD: conventional execution of any known toolchain; no
         # accreditation, and no STRICT-only pilot or isolated-regression binding.
@@ -173,7 +179,7 @@ def registered_task(project_id: str, spec_key: str) -> RegisteredTask:
         raise PipelineError("invalid registered write scope")
     registration = RegisteredTask(project, spec, owner, installation, tuple(refs), entry["toolchain"], binding,
                                   tuple(allowed), entry.get("reviewer_accreditation"), pilot, profile,
-                                  conventional)
+                                  conventional, audit)
     registration.validate_scope(spec)
     validate_binding(spec, binding, project["language"])
     validate_target(project, spec)

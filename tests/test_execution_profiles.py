@@ -121,6 +121,95 @@ class ProfileAdmissionTests(unittest.TestCase):
         run.assert_called_once()
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+class ProfileVerdictTests(unittest.TestCase):
+    """FAST and STANDARD end in READY_FOR_MERGE through their own stage sets; STRICT is untouched."""
+
+    def flow(self, profile, audit):
+        from factory_governance import GovernanceError
+        from factory_pipeline import pipeline as pl
+        from test_pipeline import NOW, Harness, OfflineExecutor, scanner_pass
+        h = Harness()
+        self.addCleanup(h.close)
+        ctx = h.ctx
+        ctx.execution_profile, ctx.audit_enabled = profile, audit
+        pl.authorize(ctx, h.auth, NOW)
+        pl.tests(ctx, h.tester_output())
+        ex = OfflineExecutor()
+        pl.red(ctx, ex)
+        pl.implement(ctx, h.dev())
+        pl.green(ctx, ex)
+        return ctx, pl, GovernanceError, scanner_pass
+
+    def test_fast_skips_security_and_audit(self):
+        ctx, pl, GovernanceError, scanner_pass = self.flow("fast", False)
+        with self.assertRaisesRegex(GovernanceError, "no security stage"):
+            pl.security(ctx, scanner_pass)
+        pl.review(ctx, {"status": "CLEAN", "detail": "synthetic"})
+        task = pl.verdict(ctx)
+        self.assertEqual(task.state, "READY_FOR_MERGE")
+        self.assertNotIn("GO", [to for _, to, _ in task.history])
+
+    def test_standard_without_auditor(self):
+        ctx, pl, GovernanceError, scanner_pass = self.flow("standard", False)
+        pl.security(ctx, scanner_pass)
+        pl.review(ctx, {"status": "CLEAN", "detail": "synthetic"})
+        with self.assertRaisesRegex(GovernanceError, "audit disabled"):
+            ctx.engine().audit(pl._load(ctx), [])
+        self.assertEqual(pl.verdict(ctx).state, "READY_FOR_MERGE")
+
+    def test_standard_with_auditor_requires_audit_before_ready(self):
+        ctx, pl, GovernanceError, scanner_pass = self.flow("standard", True)
+        pl.security(ctx, scanner_pass)
+        pl.review(ctx, {"status": "CLEAN", "detail": "synthetic"})
+        with self.assertRaises(GovernanceError):
+            pl.verdict(ctx)                                               # still REVIEWED
+        self.assertEqual(pl._load(ctx).state, "REVIEWED")
+
+    def test_strict_never_takes_profile_edges(self):
+        ctx, pl, GovernanceError, scanner_pass = self.flow("strict", True)
+        with self.assertRaises(GovernanceError):
+            pl.review(ctx, {"status": "CLEAN", "detail": "synthetic"})     # no GREEN -> REVIEWED in STRICT
+        engine = ctx.engine()
+        with self.assertRaisesRegex(GovernanceError, "STRICT tasks end in GO"):
+            engine.ready_for_merge(pl._load(ctx))
+
+    def test_invalid_profile_combinations_are_refused(self):
+        from factory_governance import GovernanceError
+        from test_pipeline import Harness
+        h = Harness()
+        self.addCleanup(h.close)
+        for profile, audit in (("strict", False), ("fast", True), ("turbo", False)):
+            with self.subTest(profile=profile, audit=audit), self.assertRaises(GovernanceError):
+                h.ctx.execution_profile, h.ctx.audit_enabled = profile, audit
+                h.ctx.engine()
+
+    def test_registry_auditor_setting(self):
+        self.assertFalse(ProfileAdmissionTests.register(self, toolchain="typescript-vitest").audit_enabled)
+        task = ProfileAdmissionTests.register(self, toolchain="typescript-vitest", entry={"auditor": True})
+        self.assertTrue(task.audit_enabled)
+        self.assertIs(task.execution_contract()["auditor"], True)
+        for change in ({"profile": "fast", "entry": {"auditor": True}}, {"entry": {"auditor": "yes"}}):
+            with self.subTest(change=change), self.assertRaisesRegex(PipelineError, "Auditor setting"):
+                ProfileAdmissionTests.register(self, toolchain="typescript-vitest", **change)
+        self.assertTrue(registry.registered_task("sandbox", "email-normalization").audit_enabled)
+
+    def test_stage_jobs_follow_the_profile(self):
+        from factory_pipeline.cloud import STAGES, stage_states
+        self.assertEqual(stage_states("strict", True), STAGES)
+        fast = stage_states("fast", False)
+        self.assertEqual((fast["security"], fast["review"], fast["auditor"], fast["final"]),
+                         (set(), {"GREEN_VERIFIED"}, set(), {"REVIEWED"}))
+        standard = stage_states("standard", False)
+        self.assertEqual((standard["review"], standard["auditor"], standard["final"]),
+                         ({"SECURITY_VERIFIED"}, set(), {"REVIEWED"}))
+        self.assertEqual(stage_states("standard", True), STAGES)
+        self.assertTrue(orchestration.continue_waves("GREEN_VERIFIED", 1, 3, "fast"))
+        self.assertFalse(orchestration.continue_waves("GREEN_VERIFIED", 1, 3, "strict"))
+
+
 class ContractTests(unittest.TestCase):
     def test_contract_shape(self):
         self.assertEqual(validate_contract({"root": "apps/web", "purposes": ["test", "build"]}, "typescript"),

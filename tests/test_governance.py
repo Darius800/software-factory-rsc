@@ -426,7 +426,9 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(TRANSITIONS["SPEC_VALIDATED"], ("AUTHORIZED", "CANCELLED"))
         self.assertNotIn("GO", TRANSITIONS["REVIEWED"])
         self.assertEqual(TRANSITIONS["MERGED"], ())
-        self.assertNotIn("MERGED", [s for k, v in TRANSITIONS.items() if k != "GO" for s in v])
+        # MERGED is reachable only from the two human-merge verdicts (STRICT GO, FAST/STANDARD READY_FOR_MERGE).
+        self.assertNotIn("MERGED", [s for k, v in TRANSITIONS.items() if k not in ("GO", "READY_FOR_MERGE")
+                                    for s in v])
 
     def test_operation_must_be_authorized(self):
         e = engine_for()

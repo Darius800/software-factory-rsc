@@ -68,7 +68,17 @@ STAGES = {
     "auditor": {"REVIEWED"},
     "final": {"AUDITED"},
 }
-TERMINAL = {"GO", "BLOCKED", "CANCELLED"}
+TERMINAL = {"GO", "READY_FOR_MERGE", "BLOCKED", "CANCELLED"}
+
+
+def stage_states(profile: str, audit: bool) -> dict:
+    """Durable states each stage job may advance, per execution profile."""
+    states = {stage: set(value) for stage, value in STAGES.items()}
+    if profile == "fast":
+        states.update(security=set(), review={"GREEN_VERIFIED"}, auditor=set(), final={"REVIEWED"})
+    elif not audit:
+        states.update(auditor=set(), final={"REVIEWED"})
+    return states
 
 
 def _tree(api, spec, *, require_current=True):
@@ -1349,14 +1359,15 @@ def run(core, api, stage, comment_id, registered):
     ctx = pipeline.Context(project, spec, book, task_id, {}, {"id": run_id, "attempt": attempt},
                            GitHubCommentAuthority(api, registered.owner, book),
                            clock=book.clock,
-                           core_sha=os.environ["GITHUB_SHA"], runner=os.environ["FACTORY_RUNNER"])
+                           core_sha=os.environ["GITHUB_SHA"], runner=os.environ["FACTORY_RUNNER"],
+                           execution_profile=registered.execution_profile, audit_enabled=registered.audit_enabled)
     stored = book.load_task(task_id)
     delegation = None
     if stage == "authorize":
         if stored is None:
             pipeline.validate_capabilities(project, spec)
             _reviewer_mode(core, registered)
-            if not _accredited(core, project):
+            if registered.audit_enabled and not _accredited(core, project):
                 raise PipelineError("NOT_READY: Auditor accreditation required")
             comment = _object(api, "GET", f"issues/comments/{comment_id}", 200)
             marker = "factory-delegation/v1\n"
@@ -1431,7 +1442,7 @@ def run(core, api, stage, comment_id, registered):
             return pipeline.cancel(stage_ctx, "cancelled or expired")
 
         return book.transaction(cancel, f"factory: cancel {task_id}").state
-    if stored["state"] not in STAGES[stage]:
+    if stored["state"] not in stage_states(registered.execution_profile, registered.audit_enabled)[stage]:
         return stored["state"]
     if pipeline._artifact(ctx, "execution_contract.json") != registered.execution_contract():
         raise PipelineError("registered execution contract differs from authorized task")
@@ -1476,7 +1487,8 @@ def run(core, api, stage, comment_id, registered):
                                                        native_packages=registered.native_packages()),
                      reviewer=review, reviewer_is_inference=mode == "opencode",
                      auditor=lambda task: _auditor(ctx, task),
-                     auditor_accredited=stage in ("auditor", "final") and _accredited(core, project))
+                     auditor_accredited=(stage in ("auditor", "final") and registered.audit_enabled
+                                         and _accredited(core, project)))
     return result.state if result else "NOT_READY"
 
 
@@ -1522,7 +1534,8 @@ def main():
             state = run(core, api, stage, comment_id, registered)
             print("Factory stage:", state)
             if stage == "final" and state not in {
-                "GO", "REWORK_REQUIRED", "BLOCKED", "CANCELLED", "SECURITY_VERIFIED"
+                "GO", "READY_FOR_MERGE", "REWORK_REQUIRED", "BLOCKED", "CANCELLED", "SECURITY_VERIFIED",
+                "GREEN_VERIFIED"
             }:
                 raise PipelineError("final stage returned an unsupported task state", [str(state)])
             output = os.environ.get("GITHUB_OUTPUT")
@@ -1530,7 +1543,8 @@ def main():
                 runner = os.environ.get("FACTORY_RUNNER", "")
                 wave = re.fullmatch(r"attempt-([1-3])-final", runner)
                 continue_waves = (orchestration.continue_waves(
-                    state, int(wave.group(1)), MAX_WAVES[registered.execution_profile]) if wave else False)
+                    state, int(wave.group(1)), MAX_WAVES[registered.execution_profile],
+                    registered.execution_profile) if wave else False)
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"task_state={state}\ncontinue_waves={str(continue_waves).lower()}\n")
     finally:
