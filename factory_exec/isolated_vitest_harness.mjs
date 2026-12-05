@@ -205,8 +205,7 @@ try {
     await vitest.close();
 } catch (error) {
     // Diagnostics go to stderr only; the verdict channel carries a fixed label.
-    process.stderr.write(String(error?.stack || error).slice(0, 4000) + '
-');
+    process.stderr.write(String(error?.stack || error).slice(0, 4000) + String.fromCharCode(10));
     fail('vitest');
 }
 if (!vitest) fail('vitest');
