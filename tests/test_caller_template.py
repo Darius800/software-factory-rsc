@@ -187,3 +187,46 @@ class LaterWaveJobConditionTests(unittest.TestCase):
                 condition = re.split(r"\n    (?:runs-on|permissions|uses):", blocks[name].split("if:", 1)[1])[0]
                 self.assertIn("!cancelled()", condition)
                 self.assertRegex(condition, r"needs\.[a-z-]+\.result == 'success'")
+
+
+class GroupedEvidenceProofTests(unittest.TestCase):
+    """Hosted simulation defect (simulation run 47571800428): the grouped "conclude" job
+    recorded the review evidence and then ran final, which proves every accepted evidence
+    against its stage job. The review's own job, the current one, was still in progress,
+    so final refused it with "no started trusted runner for the durable stage receipt"."""
+
+    def prove(self, runner, step_status, step_conclusion):
+        from types import SimpleNamespace
+        from unittest import mock
+        from factory_governance.canonical import digest
+        from factory_pipeline import cloud
+        record = {"kind": "review", "candidate_sha": "c" * 40,
+                  "run": {"id": "200", "attempt": 1, "job": "review"}}
+        producer = {"run_id": "200", "job": "review", "runner": "attempt-2-conclude", "core_sha": "a" * 40}
+        key = digest(record)
+        book = SimpleNamespace(evidence=lambda task_id: {key[7:]: {"record": record, "producer": producer}},
+                               continuation_runs=lambda task_id: frozenset())
+        ctx = SimpleNamespace(book=book, task_id="SBX-0005-1", run={"id": "200", "attempt": 1}, runner=runner)
+        task = SimpleNamespace(accepted=[("REVIEWED", "review", "c" * 40, key)])
+        job = {"name": "conclude / attempt-2-conclude", "steps": [
+            {"name": "Advance durable stage", "started_at": "2026-12-05T21:35:00Z",
+             "status": step_status, "conclusion": step_conclusion}]}
+
+        def api(core, method, path, status, body=None):
+            if path.endswith("/jobs?per_page=100"):
+                return {"total_count": 1, "jobs": [job]}
+            return {"id": 200, "event": "workflow_dispatch", "head_sha": "a" * 40}
+        with mock.patch.object(cloud, "_object", side_effect=api), \
+                mock.patch.object(cloud, "_trusted_controller_run", return_value=True):
+            cloud._prove_evidence(None, ctx, task, None)
+
+    def test_the_current_grouped_job_proves_its_own_earlier_evidence(self):
+        self.prove("attempt-2-conclude", "in_progress", None)
+        self.prove("attempt-2-conclude", "completed", "success")
+
+    def test_an_unfinished_job_of_another_runner_is_still_refused(self):
+        from factory_pipeline import PipelineError
+        with self.assertRaisesRegex(PipelineError, "no started trusted runner"):
+            self.prove("attempt-2-final", "in_progress", None)
+        with self.assertRaisesRegex(PipelineError, "no started trusted runner"):
+            self.prove("attempt-2-conclude", "queued", None)

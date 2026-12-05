@@ -1321,12 +1321,19 @@ def _prove_evidence(core, ctx, task, registered):
                                 for variant in (runner, *(f"attempt-{n}-{runner}" for n in range(1, 4)))}):
             raise PipelineError("evidence runtime or stage does not match")
         runners = [job for job in jobs if job["name"].split(" / ")[-1] == name]
-        if len(runners) != 1 or not any(
-            step.get("name") == "Advance durable stage" and step.get("started_at")
-            and step.get("conclusion") in ("success", "cancelled", "failure")
-            for step in runners[0].get("steps", [])
-        ):
+        current = run_id == ctx.run["id"] and attempt == ctx.run["attempt"] and name == ctx.runner
+        if len(runners) != 1 or not _stage_runner_started(runners[0], current):
             raise PipelineError("no started trusted runner for the durable stage receipt")
+
+
+def _stage_runner_started(job, current=False):
+    """The stage job ran its durable step. A grouped job (conclude = review + final) proves
+    evidence that this same job produced earlier: its own step is still in progress."""
+    return any(
+        step.get("name") == "Advance durable stage" and step.get("started_at")
+        and (step.get("conclusion") in ("success", "cancelled", "failure")
+             or (current and step.get("status") == "in_progress" and step.get("conclusion") is None))
+        for step in job.get("steps", []))
 
 
 def _failed_auditor_run(core, registered, comment_id, run_id, attempt, current_run, job_id=None, runner=None):
