@@ -154,6 +154,15 @@ class IsolatedHarnessTests(unittest.TestCase):
         if cls.runtimes:
             shutil.rmtree(cls.directory, ignore_errors=True)
 
+    def setUp(self):
+        # Another suite's hosted-budget alarm must not interrupt a long harness run.
+        import signal
+        if hasattr(signal, "setitimer"):
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        patcher = mock.patch.dict(os.environ, {"FACTORY_TS_DIAGNOSTICS": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def regress(self, files, changed=("factory_ts/tag.mts",), include=("tests/ts/**/*.test.mts",)):
         return isolated_regression(_box_factory(), self.node, files, list(changed), list(include), *self.runtimes)
 

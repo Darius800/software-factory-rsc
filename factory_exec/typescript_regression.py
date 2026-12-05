@@ -18,6 +18,7 @@ regression FAIL.
 """
 
 import json
+import os
 import re
 import secrets
 import shutil
@@ -49,6 +50,7 @@ TSCONFIG = {
     "verbatimModuleSyntax": True, "isolatedModules": True, "skipLibCheck": True, "types": [],
     "noFallthroughCasesInSwitch": True, "forceConsistentCasingInFileNames": True,
 }
+HARNESS_ERRORS = ("config", "exports", "unsupported export", "vitest")
 CONFIG_NAMES = re.compile(r"(?:vitest|vite)\.(?:config|workspace|projects)\.[A-Za-z]+|vitest\.setup\.[A-Za-z]+")
 
 
@@ -134,6 +136,7 @@ def isolated_regression(box_factory, node: str, tree: dict[str, bytes], candidat
                         vitest_modules: Path, typescript_modules: Path) -> dict:
     """Return a bounded regression receipt; raw framework output never enters the ledger."""
     stage = "scope"
+    observed = {}
     try:
         patterns = validate_include(list(patterns))
         tests = regression_tests(tree, patterns)
@@ -176,6 +179,12 @@ def isolated_regression(box_factory, node: str, tree: dict[str, bytes], candidat
             box.destroy()
         stage = "verdict"
         payload = _frame(execution.stdout)
+        # Core-observed facts only: the exit status and the harness's own stage label.
+        observed = {"exit_code": execution.returncode,
+                    **({"harness_error": payload["error"]} if isinstance(payload, dict)
+                       and payload.get("error") in HARNESS_ERRORS else {})}
+        if os.environ.get("FACTORY_TS_DIAGNOSTICS") == "1":  # test diagnostics, never set by the engine
+            observed["stderr_tail"] = execution.stderr[-2000:].decode("utf-8", "replace")
         status = vitest_status(payload, nonce, declared)
         if status == "ERROR":
             raise ExecError("isolated Vitest regression inconclusive")
@@ -185,4 +194,4 @@ def isolated_regression(box_factory, node: str, tree: dict[str, bytes], candidat
                 "independent_acceptance": False, "network": False}
     except (ExecError, OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return {"status": "ERROR", "reason": "isolated TypeScript regression inconclusive",
-                "failure_stage": stage, "independent_acceptance": False, "network": False}
+                "failure_stage": stage, **observed, "independent_acceptance": False, "network": False}

@@ -203,7 +203,10 @@ try {
         envFile: false, server: { watch: null },
     });
     await vitest.close();
-} catch {
+} catch (error) {
+    // Diagnostics go to stderr only; the verdict channel carries a fixed label.
+    process.stderr.write(String(error?.stack || error).slice(0, 4000) + '
+');
     fail('vitest');
 }
 if (!vitest) fail('vitest');
