@@ -169,7 +169,10 @@ const plugin = {
     },
 };
 
-// Verdict counts come from Vitest's in-memory task results in this process.
+// Verdict counts come from Vitest's task results in this process. Test files run
+// in one forked worker (RLIMIT_AS is per process); its results return over a
+// socketpair IPC channel, which /proc/<pid>/fd cannot open, so a candidate
+// child cannot inject results.
 const counts = { tests: 0, passed: 0, failed: 0, skipped: 0, errors: 0 };
 const reporter = {
     onTestRunEnd(testModules, unhandledErrors) {
@@ -195,7 +198,7 @@ try {
     process.chdir(root);
     vitest = await startVitest('test', [], {
         root, config: false, run: true, watch: false, include: config.tests,
-        exclude: ['**/node_modules/**'], pool: 'threads', maxWorkers: 1, fileParallelism: false, isolate: true,
+        exclude: ['**/node_modules/**'], pool: 'forks', maxWorkers: 1, fileParallelism: false, isolate: true,
         globals: false, environment: 'node', setupFiles: [guard], reporters: [reporter], allowOnly: false,
         passWithNoTests: false, testTimeout: 60000, hookTimeout: 60000, silent: true,
     }, {

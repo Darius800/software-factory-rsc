@@ -274,8 +274,9 @@ plus `isolated_vitest_harness.mjs`.
   code or the framework.
 - **Core configuration.** The Core harness starts Vitest with
   `config: false`, so no `vitest.config.*` or `vite.config.*` of the project is
-  read. Only the test files matched by `regression_include` run, on the
-  in-process `threads` pool, with `allowOnly: false`.
+  read. Only the test files matched by `regression_include` run, in one forked
+  worker with socketpair IPC, which a child cannot reopen through `/proc`,
+  with `allowOnly: false`.
 - **Proxied candidate modules.** Every import that resolves to a
   Developer-changed source file becomes a proxy. The decision is made by
   resolved file, so an unchanged base module that imports the candidate also
