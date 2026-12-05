@@ -239,6 +239,46 @@ def _python_response(case: dict, response: dict) -> CaseResult | None:
     return None
 
 
+# Built-in error constructors of JavaScript. Every one except Error derives
+# directly from Error; JavaScript has single inheritance.
+JS_BUILTIN_ERRORS = ("Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError",
+                     "URIError", "AggregateError")
+
+
+def js_lineage_error(mro: Any) -> str | None:
+    """Check a reported JS/TS prototype chain against the real built-in errors (T1).
+
+    The worker shares its process with candidate code, so the frame is
+    candidate-controlled. The built-in names it reports must be the chain of one
+    real built-in error, ending in Object: [Error, Object] or [X, Error, Object].
+    Two built-in families at once (a chain that could satisfy unrelated
+    expectations) is LINEAGE_AMBIGUOUS; any other malformed chain is
+    "impossible". Custom names and "~" impersonations are not built-in and are
+    ignored. Returns None, "impossible" or LINEAGE_AMBIGUOUS.
+    """
+    if (not isinstance(mro, list) or not 2 <= len(mro) <= 32 or not all(isinstance(n, str) for n in mro)
+            or mro[-1] != "Object"):
+        return "impossible"
+    named = [name for name in mro if name in JS_BUILTIN_ERRORS]
+    if mro.count("Object") != 1 or len(set(named)) != len(named) or not named or named[-1] != "Error":
+        return "impossible"
+    if named == ["Error"] or (len(named) == 2 and named[0] != "Error"):
+        return None
+    return LINEAGE_AMBIGUOUS
+
+
+def _js_response(case: dict, response: dict) -> CaseResult | None:
+    """Supervisor-side plausibility of a JavaScript or TypeScript worker response (T1)."""
+    if response.get("outcome") != "raises":
+        return None
+    problem = js_lineage_error(response.get("mro"))
+    if problem == LINEAGE_AMBIGUOUS:
+        return CaseResult(case["id"], case["criterion"], "fail", LINEAGE_AMBIGUOUS)
+    if problem:
+        return CaseResult(case["id"], case["criterion"], "error", "impossible exception lineage")
+    return None
+
+
 def _evaluate(sandbox: Any, case: dict, argv: list[str], call_timeout: float, deadline: float,
               check=None) -> CaseResult:
     """Run one case within both its own timeout and the remaining aggregate budget."""
@@ -283,7 +323,7 @@ def run_oracle(sandbox: Any, tests: dict, python: str = "/usr/bin/python3", call
 
 def run_polyglot_oracle(sandbox: Any, tests: dict, call_timeout: float = 10.0, *,
                         java_pins=(), java_artifacts=None, java_sources=(),
-                        budget: float = ACCEPTANCE_BUDGET) -> list[CaseResult]:
+                        budget: float = ACCEPTANCE_BUDGET, interpreter: str | None = None) -> list[CaseResult]:
     """Experimental JS/TS/PHP/Java acceptance executor; not an active controller binding.
 
     Use only fixed, supervisor-resolved interpreters and Core-owned workers.
@@ -306,7 +346,13 @@ def run_polyglot_oracle(sandbox: Any, tests: dict, call_timeout: float = 10.0, *
             raise ExecError("oracle interpreter unavailable", [name])
         return str(Path(path).resolve(strict=True))
 
-    interpreter = executable(tool)
+    if interpreter is not None:
+        # A supervisor-verified pinned runtime (TypeScript pilot); never a PATH lookup.
+        if language != "typescript" or not Path(interpreter).is_absolute():
+            raise ExecError("pinned interpreter supplied to another oracle")
+        interpreter = str(Path(interpreter).resolve(strict=True))
+    else:
+        interpreter = executable(tool)
     worker = sandbox.load_trusted(filename, (WORKER.parent / filename).read_bytes())
     flags = []
     prefix = []
@@ -348,7 +394,8 @@ def run_polyglot_oracle(sandbox: Any, tests: dict, call_timeout: float = 10.0, *
             results.append(CaseResult(case["id"], case["criterion"], "error", "invalid or incomplete candidate response"))
             continue
         argv = [interpreter, *flags, str(worker), *prefix, str(sandbox.work), tests["module"], request]
-        results.append(_evaluate(sandbox, case, argv, call_timeout, deadline))
+        results.append(_evaluate(sandbox, case, argv, call_timeout, deadline,
+                                 _js_response if language in ("javascript", "typescript") else None))
     return results
 
 

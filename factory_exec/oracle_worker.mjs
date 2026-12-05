@@ -88,7 +88,14 @@ async function invoke() {
                 mro.push(TRUSTED.has(type.name) && TRUSTED.get(type.name) !== type ? '~' + type.name : type.name);
             proto = getPrototypeOf(proto);
         }
-        return { outcome: 'raises', mro };
+        // The message is candidate data, like a return value; bounded and never trusted.
+        let message = '';
+        try {
+            message = typeof error.message === 'string' ? error.message.slice(0, 1000) : '';
+        } catch {
+            message = '';
+        }
+        return { outcome: 'raises', mro, message };
     }
     const kind = nonportable(value, 0);
     return kind ? { outcome: 'nonportable', kind } : { outcome: 'return', value };

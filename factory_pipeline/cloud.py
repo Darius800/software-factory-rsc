@@ -25,6 +25,8 @@ from factory_exec.native_gradle import run_native_gradle
 from factory_exec.native_packages import (install_native_packages, prepare_npm_archives,
                                           prepare_composer_archives, prepare_pnpm)
 from factory_exec.oracle import run_oracle, run_polyglot_oracle
+from factory_exec import node_toolchain
+from factory_exec.typescript_regression import isolated_regression
 from factory_exec.line_coverage import measure_coverage, validate_report
 from factory_exec import ExecError
 from factory_exec.node_runtime import install_node_runtime, prepare_node_runtime
@@ -159,9 +161,12 @@ def unittest_status(counts, declared):
 
 class PilotExecutor:
     def __init__(self, toolchain="python-unittest", *, java_pins=(), java_native=None, native_packages=None,
-                 java_source_scope=()):
+                 java_source_scope=(), regression_include=()):
         if toolchain not in TOOLCHAINS:
             raise PipelineError("unaccredited cloud executor")
+        if regression_include and (toolchain != "typescript-vitest" or native_packages is not None):
+            raise PipelineError("declared regression scope requires the isolated TypeScript executor")
+        self.regression_include = tuple(regression_include)
         self.toolchain = toolchain
         self.language, self.framework = TOOLCHAINS[toolchain]
         validate_pins(java_pins)
@@ -270,6 +275,8 @@ class PilotExecutor:
                 with tempfile.TemporaryDirectory() as work:
                     _materialize(tree, Path(work))
                     box.load_workspace(Path(work))
+            if self.regression_include:
+                java_args["interpreter"] = node_toolchain.ensure()
             return (run_oracle(box, tests) if self.language == "python"
                     else run_polyglot_oracle(box, tests, call_timeout=60, **java_args))
         finally:
@@ -300,7 +307,27 @@ class PilotExecutor:
         finally:
             box.destroy()
 
+    def typescript_regression(self, tree, candidate_paths):
+        """Isolated Vitest regression plus strict type check on the pinned Node (pilot)."""
+        if candidate_paths is None:
+            raise PipelineError("NOT_READY: isolated TypeScript regression requires the candidate paths")
+        node = node_toolchain.ensure()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipts = {**{f"vitest:{key}": value for key, value in
+                           prepare_node_runtime("vitest", root / "vitest").items()},
+                        **{f"typescript:{key}": value for key, value in
+                           prepare_node_runtime("typescript", root / "typescript").items()},
+                        **node_toolchain.receipt()}
+            result = isolated_regression(Sandbox, node, tree, candidate_paths, self.regression_include,
+                                         root / "vitest" / "node_modules", root / "typescript" / "node_modules")
+        if result.get("status") in ("PASS", "FAIL"):
+            result = {**result, "dependency_hashes": receipts}
+        return result
+
     def regression(self, tree, candidate_paths=None):
+        if self.regression_include:
+            return self.typescript_regression(tree, candidate_paths)
         if self.native_packages is not None:
             return self.package_regression(tree)
         if self.java_native is not None:
@@ -589,7 +616,11 @@ def _tester(ctx, task, execution, toolchain="python-unittest"):
            if language == "php" else
            "Java tasks target public static non-void methods; use JUnit Jupiter in src/test/java and only the exact approved application dependencies in the specification. "
            "Oracle arguments are portable scalars only; null is a String, booleans are boolean, integers in 32-bit range are int, "
-           "larger integers are long. " if language == "java" else "")
+           "larger integers are long. " if language == "java" else
+           "TypeScript tasks: import describe, it and expect from vitest explicitly; import the target by a relative "
+           "path with its file extension; call only exported functions with JSON values (no floats or undefined); "
+           "assert thrown errors by built-in class or message; no skips, todos or only. "
+           if language == "typescript" else "")
         + "Encode literal inputs in full. Omit explanations. Do not write implementation files.",
         contract, task, **({"tester_context": ctx} if revocation_trial else {}),
     )
@@ -679,7 +710,11 @@ def _developer(ctx, task):
                             "defaults, annotations, classes, dynamic calls or nonempty package initializers; "
                             "ordinary control flow and restricted primitive builtins/string methods are supported. "
                             "Every source body line must be honestly exercised by the independent oracle."
-                            if "coverage_contract" in ctx.spec else ""), encoding="utf-8")
+                            if "coverage_contract" in ctx.spec else "")
+                         + (" TypeScript contract: erasable syntax only (no enum, namespace or parameter "
+                            "properties); export only named functions; import local modules by relative path with "
+                            "their extension; no package or Node built-in imports; code must pass tsc --strict."
+                            if ctx.project.get("language") == "typescript" else ""), encoding="utf-8")
         command = claude_command(cli, str(rules), "claude-sonnet-5-5", tools="")
         response = run_claude(command + ["--max-turns", "1"], work, key, prompt, timeout=300)
     files = developer_context.complete_files(_answer(_developer_result(response), key), paths, prior, key)
@@ -1425,7 +1460,8 @@ def run(core, api, stage, comment_id, registered):
                      executor=PilotExecutor(registered.toolchain, java_pins=registered.java_pins(),
                                             java_native=registered.java_native(),
                                             java_source_scope=(*spec["scope"]["read"], *spec["scope"]["write"]),
-                                            native_packages=registered.native_packages()),
+                                            native_packages=registered.native_packages(),
+                                            regression_include=tuple(registered.tester.get("regression_include", ()))),
                      scanner=lambda base, cand: _scan(base, cand, _candidate_security_profile(spec),
                                                        java_pins=registered.java_pins(),
                                                        java_native=registered.java_native(),

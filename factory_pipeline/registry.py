@@ -10,6 +10,7 @@ from factory_governance.policy import path_is_safe, path_matches
 from factory_governance.project import validate_project
 from factory_governance.spec import validate_spec, OWNER_EXECUTION_FIELDS
 from factory_exec import ExecError
+from factory_exec.typescript_regression import CONFIG_NAMES, validate_include
 from factory_exec.java_dependencies import JarPin, validate_pins
 from factory_exec.java_repository import RepositoryPin, validate_repository_pins
 from factory_exec.oracle import validate_tests
@@ -48,6 +49,13 @@ TOOLCHAINS = {"python-unittest": ("python", "unittest"),
 # toolchains with hosted end-to-end pilot evidence are admitted. The others
 # remain experimental executors until a reviewed Core change accredits them.
 ACCREDITED_TOOLCHAINS = frozenset({"python-unittest"})
+# Two-phase admission (v1.1.0): a toolchain that is not accredited may run only
+# its single hosted accreditation pilot. The registry entry must opt in with
+# "accreditation_pilot": true, the specification must be exactly the named
+# pilot, the binding must declare the isolated regression scope, and no
+# application packages are admitted. Accreditation itself needs a later Core
+# change with the pilot's hosted evidence.
+PILOT_TOOLCHAINS = {"typescript-vitest": "SBX-0003"}
 
 
 @dataclass(frozen=True)
@@ -61,6 +69,7 @@ class RegisteredTask:
     tester: dict
     allowed_write: tuple[str, ...]
     reviewer_accreditation: dict | None
+    accreditation_pilot: bool = False
 
     def validate_scope(self, spec: dict) -> None:
         validate_spec(spec, self.project)
@@ -80,7 +89,8 @@ class RegisteredTask:
     def execution_contract(self) -> dict:
         return {"owner": self.owner, "installation_variable": self.installation_variable,
                 "toolchain": self.toolchain, "allowed_write": list(self.allowed_write), "tester": self.tester,
-                "reviewer_accreditation": self.reviewer_accreditation}
+                "reviewer_accreditation": self.reviewer_accreditation,
+                **({"accreditation_pilot": True} if self.accreditation_pilot else {})}
 
 
 def _document(name: str) -> dict:
@@ -115,14 +125,22 @@ def registered_task(project_id: str, spec_key: str) -> RegisteredTask:
     toolchain = entry["toolchain"]
     if toolchain not in TOOLCHAINS or TOOLCHAINS[toolchain][0] != project["language"]:
         raise PipelineError("registered toolchain has no independent cloud executor")
-    if toolchain not in ACCREDITED_TOOLCHAINS:
+    pilot = entry.get("accreditation_pilot", False)
+    if type(pilot) is not bool:
+        raise PipelineError("invalid accreditation pilot flag")
+    if toolchain in ACCREDITED_TOOLCHAINS:
+        if pilot:
+            raise PipelineError("accreditation pilot flag on an accredited toolchain")
+    elif not (pilot and PILOT_TOOLCHAINS.get(toolchain) == spec.get("spec_id")
+              and isinstance(binding, dict) and "regression_include" in binding
+              and "native_packages" not in binding and not spec.get("dependencies")):
         raise PipelineError("NOT_READY: registered toolchain is not accredited", [toolchain])
     reviewed_java_pins(spec, binding, toolchain)
     allowed = entry["allowed_write"]
     if not isinstance(allowed, list) or not allowed or any(not path_is_safe(path) for path in allowed):
         raise PipelineError("invalid registered write scope")
     registration = RegisteredTask(project, spec, owner, installation, tuple(refs), entry["toolchain"], binding,
-                                  tuple(allowed), entry.get("reviewer_accreditation"))
+                                  tuple(allowed), entry.get("reviewer_accreditation"), pilot)
     registration.validate_scope(spec)
     validate_binding(spec, binding, project["language"])
     validate_target(project, spec)
@@ -185,7 +203,7 @@ def reviewed_java_pins(spec, binding, toolchain):
 
 def validate_binding(spec: dict, binding: dict, language="python") -> None:
     """Constrain the reviewed function-oracle execution contract."""
-    if (not isinstance(binding, dict) or set(binding) - {"path", "test_module", "test_function", "boundary_inputs", "java_dependencies", "java_native", "native_packages"}
+    if (not isinstance(binding, dict) or set(binding) - {"path", "test_module", "test_function", "boundary_inputs", "java_dependencies", "java_native", "native_packages", "regression_include"}
             or not {"path", "test_module", "test_function"} <= set(binding)):
         raise PipelineError("invalid registered execution binding")
     if ("java_dependencies" in binding or "java_native" in binding) and language != "java":
@@ -217,6 +235,20 @@ def validate_binding(spec: dict, binding: dict, language="python") -> None:
                                     or any(part.startswith(".") for part in path.split("/"))
                                     for path in writes):
         raise PipelineError("non-Python task may only change explicit source and test files")
+    if language in ("javascript", "typescript") and any(CONFIG_NAMES.fullmatch(path.split("/")[-1])
+                                                        for path in writes):
+        # The Core harness ignores project configuration, and no task may write it.
+        raise PipelineError("task may not change test framework configuration")
+    if "regression_include" in binding:
+        if language != "typescript":
+            raise PipelineError("declared regression scope requires the TypeScript executor")
+        try:
+            patterns = validate_include(binding["regression_include"])
+        except ExecError as exc:
+            raise PipelineError("invalid declared regression scope") from exc
+        if any(is_test_path(path) and not any(path_matches(pattern, path) for pattern in patterns)
+               for path in writes):
+            raise PipelineError("independent test path outside the declared regression scope")
     if language == "java" and any(
             not path.startswith(("src/main/java/", "src/test/java/"))
             or (is_test_path(path) and not path.startswith("src/test/java/"))

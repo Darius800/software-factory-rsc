@@ -438,9 +438,10 @@ sys.exit(0 if physical == expected else 1)
 
 def validate_node_framework(pins, node_framework):
     """Keep the Core framework and project package identities separate."""
-    from factory_exec.node_runtime import VERSIONS, runtime_contract
+    from factory_exec.node_runtime import runtime_contract
+    # Test frameworks only; the Core type checker is not a regression framework.
     if (not isinstance(node_framework, tuple) or len(node_framework) != 3
-            or not isinstance(node_framework[0], str) or node_framework[0] not in VERSIONS):
+            or not isinstance(node_framework[0], str) or node_framework[0] not in ("jest", "vitest")):
         raise ExecError("invalid separate Node framework binding")
     framework, prepared, receipt = node_framework
     if receipt != runtime_contract(framework):

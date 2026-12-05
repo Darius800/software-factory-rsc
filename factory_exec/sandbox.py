@@ -128,6 +128,39 @@ class Sandbox:
             raise ExecError("trusted file unavailable after installation") from exc
         return target
 
+    def load_trusted_tree(self, name: str, source: Path) -> Path:
+        """Copy a prepared directory (no links or special files) into the trusted
+        area: root-owned, never writable by the sandbox user and mounted read-only
+        inside every sandbox run. Candidate children cannot rewrite it."""
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", name):
+            raise ExecError("invalid trusted tree name")
+        source, target = Path(source), self.trusted / name
+        expected = 0
+        for path in source.rglob("*"):
+            info = path.lstat()
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                raise ExecError("link or special file in trusted tree", [str(path.relative_to(source))])
+            expected += 1
+        if target.exists() or target.is_symlink():
+            raise ExecError("trusted tree already present")
+        for args in (("install", "-d", "-m", "0755", "-o", "root", "-g", "root", "--", str(target)),
+                     ("cp", "-a", "--no-dereference", f"{source}/.", str(target)),
+                     ("chown", "-R", "root:root", str(target)),
+                     ("chmod", "-R", "u+rwX,go+rX,go-w", str(target))):
+            if _sudo(*args, timeout=600).returncode:
+                raise ExecError("trusted tree installation failed")
+        count = 0
+        for directory, subdirs, files in os.walk(target, followlinks=False):
+            for entry in subdirs + files:
+                info = (Path(directory) / entry).lstat()
+                if (info.st_uid != 0 or info.st_mode & 0o022
+                        or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))):
+                    raise ExecError("trusted tree verification failed")
+                count += 1
+        if count != expected:
+            raise ExecError("trusted tree verification failed")
+        return target
+
     def _script(self, argv: list[str], cwd: Path, network: bool, *, local_ipc: bool = False) -> list[str]:
         if local_ipc and network:
             raise ExecError("local IPC requires an isolated network namespace")

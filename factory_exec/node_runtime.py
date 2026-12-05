@@ -18,8 +18,9 @@ from pathlib import Path
 from factory_exec import ExecError
 
 ROOT = Path(__file__).resolve().parent / "node_runtime"
-VERSIONS = {"jest": "30.5.2", "vitest": "5.1.2"}
-ENTRY = {"jest": "node_modules/jest/bin/jest.js", "vitest": "node_modules/vitest/vitest.mjs"}
+VERSIONS = {"jest": "30.5.2", "vitest": "5.1.2", "typescript": "6.0.3"}
+ENTRY = {"jest": "node_modules/jest/bin/jest.js", "vitest": "node_modules/vitest/vitest.mjs",
+         "typescript": "node_modules/typescript/bin/tsc"}
 MAX_FILES = 80000
 MAX_BYTES = 512 * 1024 * 1024
 PKG = r"(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*"
