@@ -1321,12 +1321,19 @@ def _prove_evidence(core, ctx, task, registered):
                                 for variant in (runner, *(f"attempt-{n}-{runner}" for n in range(1, 4)))}):
             raise PipelineError("evidence runtime or stage does not match")
         runners = [job for job in jobs if job["name"].split(" / ")[-1] == name]
-        if len(runners) != 1 or not any(
-            step.get("name") == "Advance durable stage" and step.get("started_at")
-            and step.get("conclusion") in ("success", "cancelled", "failure")
-            for step in runners[0].get("steps", [])
-        ):
+        current = run_id == ctx.run["id"] and attempt == ctx.run["attempt"] and name == ctx.runner
+        if len(runners) != 1 or not _stage_runner_started(runners[0], current):
             raise PipelineError("no started trusted runner for the durable stage receipt")
+
+
+def _stage_runner_started(job, current=False):
+    """The stage job ran its durable step. A grouped job (conclude = review + final) proves
+    evidence that this same job produced earlier: its own step is still in progress."""
+    return any(
+        step.get("name") == "Advance durable stage" and step.get("started_at")
+        and (step.get("conclusion") in ("success", "cancelled", "failure")
+             or (current and step.get("status") == "in_progress" and step.get("conclusion") is None))
+        for step in job.get("steps", []))
 
 
 def _failed_auditor_run(core, registered, comment_id, run_id, attempt, current_run, job_id=None, runner=None):
@@ -1403,8 +1410,10 @@ def advance_cloud_stage(ctx, stage, mode, **callbacks):
     evidence. Subsequent developer/green/security jobs are state-gated
     no-ops until the exact candidate receives a terminal review.
     """
+    # "conclude" groups review and final in one job (v1.1.0); the deferral applies to both runners.
     can_defer = (stage == "review" and mode == "codex"
-                 and ctx.runner in ("attempt-1-review", "attempt-2-review"))
+                 and ctx.runner in ("attempt-1-review", "attempt-2-review",
+                                    "attempt-1-conclude", "attempt-2-conclude"))
     before = pipeline._load(ctx) if can_defer else None
     try:
         return advance(ctx, **callbacks)
@@ -1874,7 +1883,8 @@ if __name__ == "__main__":
             status = next((detail[5:] for detail in exc.errors if re.fullmatch(r"HTTP [45][0-9]{2}", detail)), None)
             if status is not None:
                 diagnostic = {**diagnostic, "http_status": int(status)}
-        record = {"stage": stage if stage in {"authorize", "cancel", "probe", *STAGES} else "unknown",
+        record = {"stage": stage if stage in {"authorize", "cancel", "probe", "schedule", *STAGES, *STAGE_GROUPS}
+                  else "unknown",
                   **diagnostic}
         print(canonical_bytes(record).decode(), file=sys.stderr)
         sys.exit(1)
