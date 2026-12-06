@@ -59,6 +59,17 @@ def _write_commit(api: Any, item: dict, identity: dict, blobs: set[str]) -> None
         raise PipelineError("GitHub commit differs from evaluated commit")
 
 
+def _write_chain(api: Any, chain: list[dict], identity: dict, base_tree: dict[str, bytes]) -> None:
+    # The caller has already checked the complete base tree against GitHub's
+    # exact authorized commit. Its blobs therefore already exist in this repo.
+    # Keep one cache across the tests commit and every implementation/rework
+    # commit, including content reused under a different path. The full tree
+    # and commit SHA checks in _write_commit remain mandatory.
+    blobs = {changeset.blob_sha(content) for content in base_tree.values()}
+    for item in chain:
+        _write_commit(api, item, identity, blobs)
+
+
 def publish_branch(ctx: Context, api: Any, expected_published_head: str | None) -> str:
     """Publish only the approved candidate branch via create or fast-forward."""
     ctx.check_budget()
@@ -99,9 +110,7 @@ def publish_branch(ctx: Context, api: Any, expected_published_head: str | None) 
     name, email = changeset.AUTHOR
     timestamp = datetime.fromtimestamp(plan["timestamp"], timezone.utc)
     identity = {"name": name, "email": email, "date": timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")}
-    blobs: set[str] = set()
-    for item in chain:
-        _write_commit(api, item, identity, blobs)
+    _write_chain(api, chain, identity, ctx.base_tree)
     if (_head(api, target) != plan["base_sha"] or _head(api, branch) != remote_head
             or _load(ctx) != task or ctx.book.is_revoked(auth["nonce"])
             or parse_time(ctx.clock()) >= parse_time(auth["expires_at"])
