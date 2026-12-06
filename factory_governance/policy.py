@@ -78,7 +78,10 @@ def profile_rank(profile: str) -> int:
 
 # ---- paths -----------------------------------------------------------------
 
-_SAFE_PATH = re.compile(r"^[A-Za-z0-9_.\-*/?]+$")
+# Also the Next.js App Router segment syntax: [param], [[...param]], (group) and @slot.
+# These characters are literal in factory globs (_glob_regex escapes them) and need no
+# quoting: commands receive paths as argv, never through a shell.
+_SAFE_PATH = re.compile(r"^[A-Za-z0-9_.\-*/?\[\]()@]+$")
 
 
 # Windows device names alias devices in any directory, with or without extension.
