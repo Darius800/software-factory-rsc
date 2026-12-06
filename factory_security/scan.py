@@ -249,6 +249,14 @@ def run_scanner(tool: str, target: Path, bin_dir: Path | None, out: Path, timeou
             with tempfile.TemporaryDirectory(prefix="factory-semgrep-") as work:
                 try:
                     isolated = private_copy(target, Path(work) / "tree", include_paths)
+                    # Without a .semgrepignore (the candidate's own is renamed by private_copy),
+                    # Semgrep applies its default ignore list (test/, tests/, build/, vendor/...)
+                    # and skips aliased modules there. An explicit empty one replaces that list,
+                    # so every module the coverage check below requires is scanned.
+                    ignore = isolated / ".semgrepignore"
+                    if ignore.exists() or ignore.is_symlink():
+                        raise SecurityError("Semgrep ignore file collides", [".semgrepignore"])
+                    ignore.write_bytes(b"")
                     aliases = {}
                     for relative in modules:
                         source = isolated / relative
