@@ -124,7 +124,16 @@ class InvocationTests(unittest.TestCase):
            "GITHUB_ACTIONS": "true", "GITHUB_SHA": "a" * 40}
 
     def main(self, **change):
-        env = {**self.ENV, **change}
+        import shutil, tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        registry = Path(tmp.name) / ".factory"
+        shutil.copytree(Path(cloud.__file__).parent / "projects", registry)
+        env = {**self.ENV,
+               "FACTORY_REGISTRY_DIR": str(registry),
+               "FACTORY_PROJECT_ID": "sandbox",
+               "FACTORY_SPEC_KEY": "email-normalization",
+               **change}
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(cloud, "installation_api", side_effect=RuntimeError("reached credentials")):
             return cloud.main()
