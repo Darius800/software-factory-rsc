@@ -252,6 +252,31 @@ class CopyAndApplicabilityTests(unittest.TestCase):
                 run.assert_not_called()
             self.assertTrue(source.is_file())
 
+    def test_module_scan_replaces_semgrep_default_ignore_list(self):
+        # Semgrep's default ignore list skips test/ and tests/; the private alias tree carries an
+        # explicit empty .semgrepignore so aliased modules there are scanned, and the candidate's
+        # own .semgrepignore stays neutralized content.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t) / "repo"
+            (root / "test").mkdir(parents=True)
+            (root / "test" / "unit.test.mjs").write_text("function f(x) { return x; }\n", encoding="utf-8")
+            (root / ".semgrepignore").write_bytes(b"test/\n")
+            seen = {}
+
+            def report(cmd, timeout):
+                target = Path(cmd[-1])
+                seen["ignore"] = (target / ".semgrepignore").read_bytes()
+                seen["neutralized"] = (target / ".semgrepignore.factory-neutralized").read_bytes()
+                alias = target / "test" / "unit.test.mjs.js"
+                return 0, json.dumps({"paths": {"scanned": [str(alias)]}, "results": []}).encode(), b"", 0.0, ""
+
+            with mock.patch.object(security_scan, "_find", return_value=Path("semgrep")), \
+                    mock.patch.object(security_scan, "_run", side_effect=report):
+                r = security_scan.run_scanner("semgrep", security_scan.private_copy(root, Path(t) / "copy"),
+                                              None, Path(t))
+            self.assertEqual(r.status, "PASS", r.reason)
+            self.assertEqual(seen, {"ignore": b"", "neutralized": b"test/\n"})
+
     def test_scanner_scope_keeps_tracked_source_under_build_directory(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t) / "repo"
@@ -458,6 +483,12 @@ class RealScannerTests(unittest.TestCase):
                 bad.write_text("function bad(x) { return eval(x); }\n", encoding="utf-8")
                 (root / ("safe" + suffix)).write_text("function safe(x) { return x; }\n", encoding="utf-8")
                 expected.add(bad.name)
+            # Directories on Semgrep's default ignore list are scanned too.
+            for folder in ("test", "tests"):
+                (root / folder).mkdir()
+                (root / folder / "bad.test.mjs").write_text("function bad(x) { return eval(x); }\n",
+                                                            encoding="utf-8")
+                expected.add(f"{folder}/bad.test.mjs")
             r = security_scan.run_scanner("semgrep", root, Path(BIN), Path(t))
             self.assertEqual(r.status, "PASS", r.reason)
             self.assertEqual({f.path for f in r.findings if f.rule == "js-eval"}, expected)
