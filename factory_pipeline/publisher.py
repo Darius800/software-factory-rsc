@@ -5,6 +5,7 @@ published head. The candidate never runs in this process.
 """
 
 import base64
+from contextlib import nullcontext
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -13,6 +14,8 @@ from factory_governance.authorization import parse_time
 from factory_governance.canonical import digest
 from factory_governance.policy import policy_digest
 from factory_pipeline import PipelineError, changeset
+from factory_pipeline.git_publication import for_api
+from factory_state.store import GitHubAPI
 from factory_pipeline.pipeline import Context, _artifact, _load, publication_plan, verify_publication
 
 
@@ -99,26 +102,36 @@ def publish_branch(ctx: Context, api: Any, expected_published_head: str | None) 
     name, email = changeset.AUTHOR
     timestamp = datetime.fromtimestamp(plan["timestamp"], timezone.utc)
     identity = {"name": name, "email": email, "date": timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")}
-    blobs: set[str] = set()
-    for item in chain:
-        _write_commit(api, item, identity, blobs)
-    if (_head(api, target) != plan["base_sha"] or _head(api, branch) != remote_head
-            or _load(ctx) != task or ctx.book.is_revoked(auth["nonce"])
-            or parse_time(ctx.clock()) >= parse_time(auth["expires_at"])
-            or not ctx.authority.verify(auth).authenticated):
-        raise PipelineError("task or branch changed while constructing Git objects")
-    ref = f"refs/heads/{branch}"
-    head = plan["candidate_sha"]
-    ctx.check_budget()
-    ctx.book.claim_publication(auth["nonce"], ctx.task_id, digest(auth), branch, head, task.state)
-    if not recovering:
-        if expected_published_head is None:
-            _object(api, "POST", "git/refs", 201, {"ref": ref, "sha": head})
+    # Hosted publication uses Git pack transport, not one REST request per file.
+    # Legacy test doubles retain their in-memory Git Data simulation.
+    transport_context = for_api(api) if isinstance(api, GitHubAPI) else nullcontext(None)
+    with transport_context as transport:
+        if transport is not None:
+            if transport.prepare(plan["base_sha"], ctx.base_tree, chain, plan["timestamp"]) != plan["candidate_sha"]:
+                raise PipelineError("Git candidate differs from the publication plan")
         else:
-            _object(api, "PATCH", f"git/{ref}", 200, {"sha": head, "force": False})
-    commit = _object(api, "GET", f"git/commits/{head}", 200)
-    errors = verify_publication(plan, _head(api, branch), commit.get("tree", {}).get("sha"))
-    if errors:
-        raise PipelineError("published tree or head verification failed", errors)
-    ctx.book.finish_publication(auth["nonce"], ctx.task_id, branch, head)
-    return head
+            blobs: set[str] = set()
+            for item in chain:
+                _write_commit(api, item, identity, blobs)
+        if (_head(api, target) != plan["base_sha"] or _head(api, branch) != remote_head
+                or _load(ctx) != task or ctx.book.is_revoked(auth["nonce"])
+                or parse_time(ctx.clock()) >= parse_time(auth["expires_at"])
+                or not ctx.authority.verify(auth).authenticated):
+            raise PipelineError("task or branch changed while constructing Git objects")
+        ref = f"refs/heads/{branch}"
+        head = plan["candidate_sha"]
+        ctx.check_budget()
+        ctx.book.claim_publication(auth["nonce"], ctx.task_id, digest(auth), branch, head, task.state)
+        if not recovering:
+            if transport is not None:
+                transport.push(branch, expected_published_head, head)
+            elif expected_published_head is None:
+                _object(api, "POST", "git/refs", 201, {"ref": ref, "sha": head})
+            else:
+                _object(api, "PATCH", f"git/{ref}", 200, {"sha": head, "force": False})
+        commit = _object(api, "GET", f"git/commits/{head}", 200)
+        errors = verify_publication(plan, _head(api, branch), commit.get("tree", {}).get("sha"))
+        if errors:
+            raise PipelineError("published tree or head verification failed", errors)
+        ctx.book.finish_publication(auth["nonce"], ctx.task_id, branch, head)
+        return head

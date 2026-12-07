@@ -105,6 +105,14 @@ class DispatchPermissionTests(unittest.TestCase):
                  (".github/workflows/factory-schedule.yml", "developer", "dedicated scheduler workflow"),
                  (".github/workflows/factory-schedule.yml", "schedule", "reached credentials"),
                  (".github/workflows/factory-stage.yml", "developer", "reached credentials"))
+        import shutil, tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        registry = Path(tmp.name) / ".factory"
+        shutil.copytree(Path(cloud.__file__).parent / "projects", registry)
+        base.update(FACTORY_REGISTRY_DIR=str(registry),
+                    FACTORY_PROJECT_ID="sandbox",
+                    FACTORY_SPEC_KEY="email-normalization")
         for workflow, stage, outcome in cases:
             env = {**base, "FACTORY_ENGINE_WORKFLOW": workflow, "FACTORY_STAGE": stage}
             with self.subTest(workflow=workflow, stage=stage), mock.patch.dict(os.environ, env), \

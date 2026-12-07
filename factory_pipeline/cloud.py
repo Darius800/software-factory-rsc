@@ -1012,7 +1012,7 @@ def _review_pr(ctx, api, task, *, publish, allow_owner_ready=False):
         raise PipelineError("multiple review pull requests")
     if not matches and publish:
         _review_authority(ctx, task)
-        _object(api, "POST", "pulls", 201, {"title": "Factory Sandbox candidate", "head": branch,
+        _object(api, "POST", "pulls", 201, {"title": f"Factory {ctx.spec['spec_id']}: {ctx.spec['title']}"[:200], "head": branch,
                  "base": ctx.spec["base_branch"], "draft": True,
                  "body": "Automated candidate for exact-SHA Codex review. Human approval required."})
         matches = _pull_requests(api, request)
@@ -1771,8 +1771,9 @@ def _candidate_security_profile(spec):
 
 
 def main():
-    registered = registered_task(os.environ.get("FACTORY_PROJECT_ID", "sandbox"),
-                                 os.environ.get("FACTORY_SPEC_KEY", "email-normalization"))
+    if not os.environ.get("FACTORY_REGISTRY_DIR"):
+        raise PipelineError("hosted projects require an explicit .factory registry")
+    registered = registered_task(os.environ["FACTORY_PROJECT_ID"], os.environ["FACTORY_SPEC_KEY"])
     # OPS-02: the Core repository itself, or a private project calling the
     # pinned engine reusable workflow (state then stays in that project).
     context = execution_context(os.environ, None if os.environ.get("GITHUB_REPOSITORY") == CORE_REPOSITORY
