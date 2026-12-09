@@ -111,10 +111,17 @@ identities, and no agent entry can hold the approver role.
 Fields: `spec_id` (`^[A-Z]{2,6}-[0-9]{4}$`), `title`, `source_issue{repository,number}`,
 `repository`, `base_branch`, `base_sha`, `profile`, `category`, `priority`, `objective`,
 `requirements{functional[REQ-n], non_functional[NFR-n]}`, `scope{write[], read[]}`,
-`exclusions[]`, `constraints[]`, `acceptance_criteria[AC-n → REQ/NFR, given/when/then]`,
+`exclusions[]`, `constraints[]`, `acceptance_criteria[AC-n → REQ/NFR, given/when/then, optional args]`,
 `security_requirements[SEC-n]`, `test_plan{strategy, cases[AC-n, level]}`,
 `dependencies[]`, `risks[RISK-n + mitigation]`, `rollback{required, plan}`,
 `agents{architect, tester, developer, reviewer, auditor}`.
+
+`args` is the literal JSON argument list of the target call for that criterion (no floats;
+`[]` is a legitimate call without arguments). It is declared for every criterion or for none.
+When declared, every Tester oracle case of the criterion must carry exactly those arguments
+(canonical JSON, so `true` is not `1`) and no keyword arguments. Independently, every oracle
+case must state `args` explicitly; the Tester stage refuses an oracle that omits them, and RED
+and GREEN refuse to execute a stored oracle whose inputs are not bound (CEAC-0107).
 
 Semantic checks: repository, issue repository and branch match the project; profile ≥
 project profile; every requirement has an AC; every AC references a real requirement and

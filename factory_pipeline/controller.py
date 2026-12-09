@@ -25,6 +25,28 @@ PATH = "factory-smoke.txt"
 CONTENT = b"Software Factory synthetic distribution and publication check.\n"
 
 
+_CAUSE_NAME = re.compile(r"[A-Z][A-Za-z0-9]{0,63}")
+_CAUSE_STATUS = re.compile(r"HTTP [45][0-9]{2}")
+
+
+def persistence_failure(code: str, message: str, cause: BaseException, outcome: str = "received") -> StageFailure:
+    """A stage-persistence failure whose diagnostic names the cause without exposing it.
+
+    Only the exception class name and, for a refused GitHub call, its HTTP status are
+    kept: never the message, paths, SHAs, ledger contents or provider output.
+    """
+    failure = StageFailure(code, outcome, message)
+    name = type(cause).__name__
+    if _CAUSE_NAME.fullmatch(name):
+        failure.diagnostic["cause"] = name
+    errors = getattr(cause, "errors", None)
+    status = next((detail for detail in errors if isinstance(detail, str) and _CAUSE_STATUS.fullmatch(detail)),
+                  None) if isinstance(errors, list) else None
+    if status is not None:
+        failure.diagnostic["http_status"] = int(status[5:])
+    return failure
+
+
 def advance(
     ctx: pipeline.Context, *, tester: Callable[[Task], dict],
     developer: Callable[[Task], dict], executor: pipeline.Executor,
@@ -145,7 +167,7 @@ def advance(
                 else:
                     outcome = "received" if response is not None else "unknown"
                 code = "reservation_persistence" if outcome == "unknown" else "receipt_persistence"
-                raise StageFailure(code, outcome, "inference receipt persistence failed") from exc
+                raise persistence_failure(code, "inference receipt persistence failed", exc, outcome) from exc
 
         if not reserved:
             record()
@@ -178,7 +200,7 @@ def advance(
         except PipelineError:
             raise
         except Exception as exc:
-            raise StageFailure("tester_stage_persistence", "received", "Tester stage persistence failed") from exc
+            raise persistence_failure("tester_stage_persistence", "Tester stage persistence failed", exc) from exc
     if state == "TESTS_GENERATED":
         return persist(lambda staged: pipeline.red(staged, executor))
     if state in ("RED_VERIFIED", "REWORK_REQUIRED"):
@@ -188,7 +210,7 @@ def advance(
         except PipelineError:
             raise
         except Exception as exc:
-            raise StageFailure("developer_stage_persistence", "received", "Developer stage persistence failed") from exc
+            raise persistence_failure("developer_stage_persistence", "Developer stage persistence failed", exc) from exc
     if state == "IMPLEMENTED":
         return persist(lambda staged: pipeline.green(staged, executor))
     if state == "GREEN_VERIFIED" and not fast:

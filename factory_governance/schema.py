@@ -105,6 +105,42 @@ class List(Schema):
                 errors.append(f"{path}: duplicate items")
 
 
+class JsonArray(Schema):
+    """A literal JSON array of call arguments: null, booleans, integers, strings, arrays and objects.
+
+    Floats are refused: oracle arguments must survive every executor's JSON round trip
+    exactly. An empty array is the explicit argument list of a zero-argument call.
+    """
+
+    def __init__(self, max_depth: int = 8, max_items: int = 1000, max_string: int = 4096):
+        self.max_depth, self.max_items, self.max_string = max_depth, max_items, max_string
+
+    def check(self, value, path, errors):
+        if not isinstance(value, list):
+            errors.append(f"{path}: expected array")
+            return
+        count = [0]
+
+        def portable(item, depth):
+            count[0] += 1
+            if depth > self.max_depth or count[0] > self.max_items:
+                return False
+            if item is None or isinstance(item, bool):
+                return True
+            if isinstance(item, int):
+                return -(2 ** 53) < item < 2 ** 53
+            if isinstance(item, str):
+                return len(item) <= self.max_string
+            if isinstance(item, list):
+                return all(portable(v, depth + 1) for v in item)
+            if isinstance(item, dict):
+                return all(isinstance(k, str) and len(k) <= 200 and portable(v, depth + 1) for k, v in item.items())
+            return False
+
+        if not portable(value, 0):
+            errors.append(f"{path}: arguments must be bounded literal JSON without floats")
+
+
 class Obj(Schema):
     """fields: name -> (schema, required)."""
 

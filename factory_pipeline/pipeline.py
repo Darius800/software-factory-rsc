@@ -27,7 +27,7 @@ from factory_exec.tamper import candidate_findings
 from factory_pipeline import PipelineError, StageFailure
 from factory_pipeline import changeset as cs
 from factory_pipeline.validation_contract import (validate_capabilities, validate_target, verify_target,
-                                                  classify_missing, validate_coverage_scope)
+                                                  classify_missing, oracle_input_errors, validate_coverage_scope)
 from factory_state.authority import GitHubCommentAuthority  # noqa: F401  (re-exported for callers)
 from factory_state.ledger import DurableNonceLedger, StateBook
 
@@ -202,6 +202,9 @@ def validate_tester(ctx: Context, output: dict) -> None:
     verify_target(ctx.spec, oracle)
     if {case["criterion"] for case in oracle["cases"]} != set(_ac_ids(ctx)):
         raise StageFailure("tester_coverage", "invalid", "Tester oracle tests must cover exactly the acceptance criteria")
+    if oracle_input_errors(ctx.spec, oracle):
+        raise StageFailure("tester_oracle_inputs", "invalid",
+                           "Tester oracle inputs are missing or differ from the acceptance criteria")
     errors = cs.validate(output.get("changeset"), role="tester", base_sha=ctx.spec["base_sha"],
                          write_scope=ctx.spec["scope"]["write"], protected=ctx.project["protected_paths"])
     if errors:
@@ -224,9 +227,22 @@ def tests(ctx: Context, output: dict) -> Task:
     return _save(ctx, before, ctx.engine().record_tests(before, ev))
 
 
+def _bound_oracle(ctx: Context) -> dict:
+    """The stored oracle, refused before execution when its inputs are not bound to the criteria.
+
+    A RED verdict over unbound inputs proves nothing (a call without arguments fails on
+    any base), and GREEN over them can never pass, so neither stage may run on it.
+    """
+    oracle = _artifact(ctx, "oracle_tests.json")
+    errors = oracle_input_errors(ctx.spec, oracle)
+    if errors:
+        raise PipelineError("NOT_READY: oracle inputs are not bound to the acceptance criteria", errors[:20])
+    return oracle
+
+
 def red(ctx: Context, executor: Executor) -> Task:
     before = _load(ctx)
-    oracle = _artifact(ctx, "oracle_tests.json")
+    oracle = _bound_oracle(ctx)
     tree = cs.apply(ctx.base_tree, _artifact(ctx, "tests_changeset.json"))
     results = _acceptance(executor, tree, oracle, "red")
     missing_is_red = classify_missing(ctx.project, ctx.spec, ctx.base_tree, tree, oracle, results)
@@ -291,7 +307,7 @@ def green(ctx: Context, executor: Executor) -> Task:
     tampering = candidate_findings(tree, cs.changed_paths(change))
     if tampering:
         raise PipelineError("NOT_READY: candidate uses evaluator-tampering primitives", tampering[:20])
-    oracle = _artifact(ctx, "oracle_tests.json")
+    oracle = _bound_oracle(ctx)
     results = _acceptance(executor, tree, oracle, "green")
     status, detail = classify(results, "green", missing_is_red=False)
     reg = _regression(executor, tree, cs.changed_paths(change))
