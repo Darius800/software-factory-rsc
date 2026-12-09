@@ -19,6 +19,7 @@ retries cannot reuse it.
 import hashlib
 import json
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -29,6 +30,7 @@ from factory_state.store import GitHubRefStore, Snapshot
 
 TERMINAL = ("MERGED", "CANCELLED", "BLOCKED", "GO_REJECTED")
 RETRIES = 5
+TRANSACTION_BACKOFF = 0.2   # seconds, multiplied by the attempt number
 CORE_REPOSITORY = "example-owner/software-factory"
 
 
@@ -150,13 +152,30 @@ class StateBook:
         raise StateError("state update kept conflicting; giving up", [message])
 
     def transaction(self, action: Callable[["StateBook"], Any], message: str) -> Any:
-        """Commit a stage, its evidence and its lock changes with a single CAS."""
-        buffer = _StageBuffer(self.store.snapshot())
-        result = action(StateBook(buffer, self.repository, self.clock))
-        changes = buffer.changes()
-        if changes:
-            self.store.commit(buffer.base.head, changes, message)
-        return result
+        """Commit a stage, its evidence and its lock changes with a single CAS.
+
+        A lost CAS (ConflictError: the ref moved, or a stale read of it) proves that
+        nothing was written, so the whole action is replayed on a fresh snapshot,
+        like _update: every invariant it checks (task state, lock, revocations,
+        quotas, receipts) is re-read and the outcome stays one atomic commit. The
+        action only reads and stages ledger data; it must never call a provider,
+        so a replay cannot repeat an inference. Other failures, including a write
+        of unknown outcome, are not retried.
+        """
+        for attempt in range(RETRIES):
+            buffer = _StageBuffer(self.store.snapshot())
+            result = action(StateBook(buffer, self.repository, self.clock))
+            changes = buffer.changes()
+            if not changes:
+                return result
+            try:
+                self.store.commit(buffer.base.head, changes, message)
+                return result
+            except ConflictError:
+                if attempt == RETRIES - 1:
+                    raise
+                time.sleep(TRANSACTION_BACKOFF * (attempt + 1))   # let a lagging ref read converge
+        raise StateError("transaction retry loop exhausted", [message])
 
     def call_receipt(self, task_id: str, key: str) -> dict | None:
         path = f"tasks/{task_id}/calls/{key}.json"

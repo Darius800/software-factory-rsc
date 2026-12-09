@@ -18,8 +18,8 @@ MAP = {
     ".github/workflows/engine-full.yml": ("test_ci_targeted",),
 }
 PREFIX = {
-    "factory_state/": ("test_state", "test_ledger_git_read", "test_delegation", "test_recovery", "test_operational_budget"),
-    "factory_governance/": ("test_governance", "test_delegation", "test_execution_profiles", "test_validation_contract"),
+    "factory_state/": ("test_state", "test_ledger_git_read", "test_delegation", "test_recovery", "test_operational_budget", "test_ceac_incidents"),
+    "factory_governance/": ("test_governance", "test_delegation", "test_execution_profiles", "test_validation_contract", "test_ceac_incidents"),
     "factory_security/": ("test_security", "test_isolation"),
     "factory_exec/": ("test_isolation", "test_adapters", "test_fix22_executors", "test_execution_profiles", "test_validation_contract"),
     "factory_adapters/": ("test_adapters", "test_execution_profiles", "test_fix22_executors"),

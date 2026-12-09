@@ -12,7 +12,7 @@ from typing import Any
 from factory_governance import GovernanceError
 from factory_governance.canonical import canonical_bytes, digest
 from factory_governance.policy import PROFILES, path_is_safe, profile_rank, scope_conflicts
-from factory_governance.schema import IDENT, REPO, SHA40, Bool, Const, Int, List, Nullable, Obj, Str, validate
+from factory_governance.schema import IDENT, REPO, SHA40, Bool, Const, Int, JsonArray, List, Nullable, Obj, Str, validate
 
 SCHEMA_VERSION = "factory.spec/v1"
 MAX_CANONICAL_BYTES = 16_384
@@ -67,6 +67,10 @@ SPEC_SCHEMA = Obj({
         "given": (Str(), True),
         "when": (Str(), True),
         "then": (Str(), True),
+        # Literal call arguments of the target function for this criterion. When present the
+        # Tester must copy them exactly into every oracle case of the criterion; [] is a
+        # legitimate zero-argument call.
+        "args": (JsonArray(), False),
     }), min_items=1, unique_key="id"), True),
     "security_requirements": (List(_item("SEC"), min_items=1, unique_key="id"), True),
     "test_plan": (Obj({
@@ -139,6 +143,9 @@ def _semantic_errors(spec: dict[str, Any], project: dict[str, Any]) -> list[str]
     for rid in req_ids:
         if rid not in covered:
             errors.append(f"requirements.{rid}: no acceptance criterion")
+    declared = [ac["id"] for ac in spec["acceptance_criteria"] if "args" in ac]
+    if declared and len(declared) != len(ac_ids):
+        errors.append("acceptance_criteria: literal args must be declared for every criterion or for none")
     planned = {c["acceptance_criterion"] for c in spec["test_plan"]["cases"]}
     for c in planned - set(ac_ids):
         errors.append(f"test_plan: unknown acceptance criterion {c}")

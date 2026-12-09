@@ -108,6 +108,35 @@ def verify_target(spec, oracle):
         raise PipelineError("oracle differs from human-authorized target")
 
 
+def oracle_input_errors(spec, oracle):
+    """Inputs of an oracle that are not bound to the human-authorized criteria.
+
+    Every case states its call arguments explicitly: an executor would otherwise
+    call the target with none, so cases expecting an exception pass vacuously and
+    the others can never pass (CEAC-0107). When the specification declares the
+    literal arguments of a criterion, every case of that criterion uses exactly
+    them, compared as canonical JSON (true is not 1), and no keyword arguments.
+    """
+    from factory_governance import GovernanceError
+    from factory_governance.canonical import canonical_bytes
+
+    def same(first, second):
+        try:
+            return canonical_bytes(first) == canonical_bytes(second)
+        except GovernanceError:                 # e.g. a float: never equal to declared literal JSON
+            return False
+
+    declared = {ac["id"]: ac["args"] for ac in spec["acceptance_criteria"] if "args" in ac}
+    errors = []
+    for case in oracle["cases"]:
+        if "args" not in case:
+            errors.append(f"{case['id']}: args missing (use [] for a call without arguments)")
+        elif case["criterion"] in declared and (
+                case.get("kwargs") or not same(case["args"], declared[case["criterion"]])):
+            errors.append(f"{case['id']}: args differ from {case['criterion']}")
+    return errors
+
+
 def classify_missing(project, spec, base_tree, tree, oracle, results):
     """Allow only the expected kind of absence on the unchanged authorized base.
 

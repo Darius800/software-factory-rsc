@@ -368,8 +368,9 @@ class EndToEndTests(unittest.TestCase):
         with patch.object(store, "commit", side_effect=fail_stage):
             with self.assertRaises(StageFailure) as error:
                 advance(self.ctx, **stages)
+        # Every bounded CAS retry lost; the diagnostic names the cause class only.
         self.assertEqual(error.exception.diagnostic,
-                         {"code": "tester_stage_persistence", "outcome": "received"})
+                         {"code": "tester_stage_persistence", "outcome": "received", "cause": "ConflictError"})
         self.assertEqual(self.state(), "AUTHORIZED")
         self.assertEqual(self.h.book.evidence(self.ctx.task_id), {})
         self.assertEqual(advance(self.ctx, **stages).state, "TESTS_GENERATED")
@@ -538,7 +539,8 @@ class EndToEndTests(unittest.TestCase):
         stages = dict(tester=tester, developer=None, executor=None, scanner=None, reviewer=None, auditor=None)
         with patch.object(self.h.book, "record_call", side_effect=save), self.assertRaises(StageFailure) as error:
             advance(self.ctx, **stages)
-        self.assertEqual(error.exception.diagnostic, {"code": "receipt_persistence", "outcome": "received"})
+        self.assertEqual(error.exception.diagnostic, {"code": "receipt_persistence", "outcome": "received",
+                                                      "cause": "TimeoutError"})
         self.assertEqual(self.state(), "AUTHORIZED")
         self.assertEqual(advance(self.ctx, **stages).state, "TESTS_GENERATED")
         self.assertEqual(calls, ["AUTHORIZED"])

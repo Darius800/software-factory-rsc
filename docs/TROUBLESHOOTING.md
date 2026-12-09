@@ -21,3 +21,20 @@
   billing limit in GitHub/provider settings before new hosted runs. The
   current GitHub token cannot read Actions billing; do not broaden its scope
   just to query billing. Use Billing settings.
+
+## `*_stage_persistence` or `*_persistence` with `outcome: received`
+
+The provider response is already stored as a `received` receipt; no inference is lost.
+A stage commit is one compare-and-swap on the ledger ref. A lost CAS (`cause: ConflictError`,
+for example a concurrent ledger write or a stale read of the ref) proves nothing was written,
+so the stage is replayed on a fresh snapshot up to five times; each replay re-checks the task
+state, revocation, expiry and authority. If it still fails, the diagnostic names only the cause
+class and, for a refused GitHub call, `http_status`. Re-run the same wave as the owner: the
+receipt is replayed and no new inference is made.
+
+## `tester_oracle_inputs` or `oracle inputs are not bound to the acceptance criteria`
+
+An oracle case has no `args`, or its `args` differ from the `args` declared by its acceptance
+criterion. Executing it would call the target with the wrong inputs: cases expecting an
+exception pass vacuously and the rest can never pass. Declare literal `args` on every
+acceptance criterion of new specifications so the Tester copies them exactly.
